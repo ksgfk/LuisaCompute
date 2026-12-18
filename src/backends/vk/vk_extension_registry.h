@@ -102,6 +102,7 @@ enum class OptionalExtension : uint32_t {
     // VK_EXT_frame_boundary: a vendor-neutral frame delimiter for swapchain-less
     // compute workloads (Nsight Graphics / RenderDoc / RGP headless capture).
     FRAME_BOUNDARY,
+    CONSERVATIVE_RASTERIZATION,
     COUNT
 };
 

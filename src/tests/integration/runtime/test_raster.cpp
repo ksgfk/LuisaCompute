@@ -1,312 +1,213 @@
 #include "ut/ut.hpp"
-#include "test_device.h"
-
+#include "native_xir_raster.h"
 #include "reference_image.h"
-
-#include <filesystem>
-
-#include <luisa/runtime/rhi/command.h>
-#include <luisa/runtime/raster/raster_shader.h>
-#include <luisa/dsl/raster/raster_kernel.h>
 #include <luisa/core/logging.h>
-#include <luisa/dsl/syntax.h>
-#include <luisa/dsl/sugar.h>
-#include <luisa/runtime/stream.h>
-#include <luisa/runtime/image.h>
-#include <luisa/runtime/raster/raster_scene.h>
-#include <luisa/runtime/raster/raster_state.h>
-#include <luisa/runtime/raster/depth_buffer.h>
-#include <luisa/gui/window.h>
+#ifdef LUISA_ENABLE_GUI
 #include <luisa/core/clock.h>
-#include <luisa/runtime/context.h>
+#include <luisa/gui/window.h>
 #include <luisa/runtime/swapchain.h>
-#include <luisa/backends/ext/raster_ext.hpp>
-using namespace luisa;
-using namespace luisa::compute;
-using namespace boost::ut;
-using namespace boost::ut::literals;
-struct v2p {
-    float4 pos;
-    float2 uv;
+#endif
+
+struct RasterVaryings {
+    float4 position;
     float4 color;
 };
-LUISA_STRUCT(v2p, pos, uv, color) {};
+LUISA_STRUCT(RasterVaryings, position, color) {};
+
+// Both streams use two RGBA32F attributes. AppData maps them by semantic.
 struct Vertex {
-    float3 pos;
-    float3 normal;
-    float4 tangent;
-    float2 uv1;
-    uint color;
+    float4 position;
+    float4 normal;
 };
-void test_raster(Device &device) {
-    auto argv = boost::ut::detail::cfg::largv;
+struct NormalFirstVertex {
+    float4 normal;
+    float4 position;
+};
+static_assert(sizeof(Vertex) == 32u && offsetof(Vertex, position) == 0u);
+static_assert(sizeof(NormalFirstVertex) == 32u && offsetof(NormalFirstVertex, position) == 16u);
+LUISA_STRUCT(Vertex, position, normal) {};
+LUISA_STRUCT(NormalFirstVertex, normal, position) {};
 
-    // RasterStageKernel vert = [&](Var<AppData> var, Float time) {
-    //     Var<v2p> o;
-    //     o.pos = make_float4(var.position, 1.f);
-    //     $if (var.vertex_id >= 3) {
-    //         o.pos.y += sin(time) * 0.1f;
-    //         o.color = make_float4(0.3f, 0.6f, 0.7f, 1.0f);
-    //     }
-    //     $else {
-    //         o.color = make_float4(0.7f, 0.6f, 0.3f, 1.0f);
-    //     };
-    //     o.uv = float2(0.5);
-    //     return o;
-    // };
-    // RasterStageKernel pixel = [&](Var<v2p> i, Float time) {
-    //     return i.color;
-    // };
-    Kernel2D clear_kernel = [](ImageFloat image) noexcept {
-        image.write(dispatch_id().xy(), make_float4(0.1f));
+namespace {
+
+constexpr uint width = 1024u;
+constexpr uint height = 1024u;
+
+void test_raster(Device &device, luisa::string_view backend, MemoryBinaryIO &io, const luisa::test::ImageTestOptions &opts) {
+    RasterStageKernel vertex = [](Var<AppData> v, Float time) noexcept {
+        Var<RasterVaryings> out;
+        out.position = make_float4(v.position, 1.f);
+        $if (v.vertex_id >= 3u) {
+            out.position.y += sin(time) * .1f;
+            out.color = make_float4(.3f, .6f, .7f, 1.f);
+        }
+        $else {
+            out.color = make_float4(.7f, .6f, .3f, 1.f);
+        };
+        return out;
     };
-    // RasterKernel<decltype(vert), decltype(pixel)> kernel{vert, pixel};
-    auto opts = luisa::test::ImageTestOptions::parse(
-        boost::ut::detail::cfg::largc,
-        boost::ut::detail::cfg::largv);
-    Stream stream = device.create_stream(StreamTag::GRAPHICS);
-    static constexpr uint width = 1024;
-    static constexpr uint height = 1024;
-    auto shader = device.load_raster_shader<float, float>(luisa::format("test_{}.bin", argv[1]));
-
-    DepthBuffer depth_buffer = device.create_depth_buffer(DepthFormat::D32, uint2(width, height));
-    auto clear_shader = device.compile(clear_kernel);
-    MeshFormat mesh_format;
-    VertexAttribute attributes[] = {
-        {VertexAttributeType::Position, PixelFormat::RGBA32F},
-        {VertexAttributeType::Normal, PixelFormat::RGBA32F},
-        {VertexAttributeType::Tangent, PixelFormat::RGBA32F},
-        {VertexAttributeType::UV0, PixelFormat::RG32F},
-        {VertexAttributeType::Color, PixelFormat::RG32F},
-    };
-    mesh_format.emplace_vertex_stream(attributes);
-
-    Vertex vertices[6];
-    vertices[0].pos = {-0.5f, 0.5f, 0.5f};
-    vertices[1].pos = {0.5f, 0.5f, 0.5f};
-    vertices[2].pos = {0.0f, -0.5f, 0.5f};
-
-    vertices[3].pos = {-0.7f, 0.5f, 0.2f};
-    vertices[4].pos = {0.5f, 0.2f, 0.8f};
-    vertices[5].pos = {0.2f, -0.5f, 0.3f};
-
-    Buffer<Vertex> vert_buffer = device.create_buffer<Vertex>(6);
-    Buffer<uint> idx_buffer = device.create_buffer<uint>(3);
-    uint indices[3] = {
-        0, 1, 2};
-    stream << vert_buffer.copy_from(luisa::span{vertices, std::size(vertices)})
-           << idx_buffer.copy_from(luisa::span{indices, std::size(indices)});
-    VertexBufferView vert_buffer_view{vert_buffer};
-    Clock clock;
-    clock.tic();
+    RasterStageKernel pixel = [](Var<RasterVaryings> v) noexcept { return v.color; };
+    RasterKernel<decltype(vertex), decltype(pixel)> kernel{vertex, pixel};
+    constexpr VertexAttribute position{VertexAttributeType::Position, PixelFormat::RGBA32F};
+    constexpr VertexAttribute normal{VertexAttributeType::Normal, PixelFormat::RGBA32F};
+    MeshFormat format_a;
+    format_a.emplace_vertex_stream(std::array{position, normal});
+    auto compile_a = [&] { return device.compile(kernel, format_a); };
+    auto shader_a = opts.offline ? checked_compile(backend, io, false, compile_a) : compile_a();
+    LUISA_ASSERT(shader_a, "Failed to compile the position-first raster pipeline.");
+    auto clear = device.compile<2>([](ImageFloat image) noexcept {
+        image.write(dispatch_id().xy(), make_float4(.1f));
+    });
+    auto depth = device.create_depth_buffer(DepthFormat::D32, make_uint2(width, height));
+    constexpr std::array vertices{
+        Vertex{make_float4(-.5f, .5f, .5f, 1.f), {}},
+        Vertex{make_float4(.5f, .5f, .5f, 1.f), {}},
+        Vertex{make_float4(0.f, -.5f, .5f, 1.f), {}},
+        Vertex{make_float4(-.7f, .5f, .2f, 1.f), {}},
+        Vertex{make_float4(.5f, .2f, .8f, 1.f), {}},
+        Vertex{make_float4(.2f, -.5f, .3f, 1.f), {}}};
+    constexpr std::array indices{0u, 1u, 2u};
+    auto buffer_a = device.create_buffer<Vertex>(vertices.size());
+    auto index_buffer = device.create_buffer<uint>(indices.size());
+    auto stream = device.create_stream(StreamTag::GRAPHICS);
+    stream << buffer_a.copy_from(luisa::span{vertices}) << index_buffer.copy_from(luisa::span{indices});
+    VertexBufferView view_a{buffer_a};
     RasterState state{
         .cull_mode = CullMode::None,
-        .depth_state = DepthState{
-            .enable_depth = true,
-            .comparison = Comparison::Less,
-            .write = true},
-        .conservative = true};
+        .depth_state = {.enable_depth = true, .comparison = Comparison::Less, .write = true},
+        .conservative = device.query("conservative_raster") == "true"};
+    auto draw = [&](auto &shader, const MeshFormat &format, VertexBufferView view,
+                    ImageView<float> target, const RasterState &pipeline, float time, bool both) {
+        luisa::vector<RasterMesh> meshes;
+        meshes.emplace_back(std::array{view}, index_buffer, 1u, 0u);
+        if (both) { meshes.emplace_back(std::array{view}, index_buffer, 1u, 1u, 3); }
+        stream << clear(target).dispatch(width, height)
+               << depth.clear(1.f)
+               << shader(time).draw(std::move(meshes), format, Viewport{0u, 0u, width, height}, pipeline, &depth, target);
+    };
+
     if (!opts.offline) {
+#ifdef LUISA_ENABLE_GUI
         Window window{"Test raster", width, height};
-        Swapchain swap_chain = device.create_swapchain(
-            stream,
-            SwapchainOption{
-                .display = window.native_display(),
-                .window = window.native_handle(),
-                .size = make_uint2(width, height),
-                .wants_hdr = false,
-                .wants_vsync = false,
-                .back_buffer_count = 2,
-            });
-        Image<float> out_img = device.create_image<float>(swap_chain.backend_storage(), width, height, 1, false, true);
-        PixelFormat img_format = out_img.format();
-        (void)img_format;
+        auto swapchain = device.create_swapchain(stream, SwapchainOption{
+            .display = window.native_display(),
+            .window = window.native_handle(),
+            .size = make_uint2(width, height),
+            .wants_hdr = false,
+            .wants_vsync = false,
+            .back_buffer_count = 2});
+        auto image = device.create_image<float>(swapchain.backend_storage(), width, height, 1u, false, true);
+        Clock clock;
+        clock.tic();
         while (!window.should_close()) {
-            float time = clock.toc() / 1000.0f;
-            // add triangle mesh
-            luisa::vector<RasterMesh> meshes;
-            meshes.emplace_back(luisa::span<VertexBufferView const>{&vert_buffer_view, 1}, idx_buffer, 1, 114514);
-            meshes.emplace_back(luisa::span<VertexBufferView const>{&vert_buffer_view, 1}, idx_buffer, 1, 1919810, 3);
-            stream
-                // clear depth buffer
-                << clear_shader(out_img).dispatch(width, height)
-                << depth_buffer.clear(1.0)
-                << shader(time, time * 5).draw(std::move(meshes), mesh_format, Viewport{0, 0, width, height}, state, &depth_buffer, out_img)
-                << swap_chain.present(out_img);
+            draw(shader_a, format_a, view_a, image.view(), state, static_cast<float>(clock.toc() * .001), true);
+            stream << swapchain.present(image);
             window.poll_events();
         }
         stream << synchronize();
-        return;
-    } else {
-        // Render into a nonzero color mip whose extent matches the depth
-        // attachment. This exercises attachment-view levels, framebuffer
-        // extent derivation, and per-mip layout tracking without changing the
-        // reference image dimensions.
-        Image<float> out_img = device.create_image<float>(
-            PixelStorage::BYTE4, width * 2u, height * 2u,
-            2u, false, true);
-        auto out_view = out_img.view(1u);
-        luisa::vector<std::byte> pixels(out_view.size_bytes());
-        luisa::vector<RasterMesh> meshes;
-        meshes.emplace_back(luisa::span<VertexBufferView const>{&vert_buffer_view, 1}, idx_buffer, 1, 114514);
-        meshes.emplace_back(luisa::span<VertexBufferView const>{&vert_buffer_view, 1}, idx_buffer, 1, 1919810, 3);
-        stream
-            << clear_shader(out_view).dispatch(width, height)
-            << depth_buffer.clear(1.0)
-            << shader(0.0f, 0.0f).draw(std::move(meshes), mesh_format, Viewport{0, 0, width, height}, state, &depth_buffer, out_view)
-            << out_view.copy_to(luisa::span{pixels})
-            << synchronize();
-        if (opts.compare_path) {
-            auto result = luisa::test::compare_with_reference_file(
-                reinterpret_cast<const uint8_t *>(pixels.data()), static_cast<int>(width), static_cast<int>(height), 4,
-                *opts.compare_path);
-            LUISA_INFO("Reference comparison [test_raster]: {} ({})", result.passed ? "PASSED" : "FAILED", result.message);
-            if (!result.passed) {
-            boost::ut::expect(static_cast<bool>(result.passed)) << result.message;
-            return;
-        }
-        }
-
-        // Robustness probes for the raster backends' pipeline caches:
-        // (1) The same shader and raster state drawn with two different
-        //     MeshFormats (describing the same triangle through different
-        //     vertex buffer layouts) must produce identical results. The DX
-        //     backend used to key its PSO cache without the mesh format, so
-        //     the second draw reused the first input layout.
-        // (2) The same shader and raster state drawn into two different
-        //     color attachment formats must both render correctly. The
-        //     Vulkan backend used to key its pipeline cache without the
-        //     attachment formats, so the second draw reused a render pass
-        //     created for the first format.
-        {
-            struct PaddedVertex {
-                float4 pad;
-                float4 pos;
-            };
-            static_assert(sizeof(PaddedVertex) == 32u);
-            PaddedVertex padded[6];
-            for (size_t i = 0; i < 6u; ++i) {
-                padded[i].pad = make_float4(0.f);
-                padded[i].pos = make_float4(vertices[i].pos, 1.f);
-            }
-            Buffer<PaddedVertex> padded_buffer = device.create_buffer<PaddedVertex>(6);
-            stream << padded_buffer.copy_from(luisa::span{padded, std::size(padded)});
-            VertexBufferView padded_view{padded_buffer};
-
-            // Mesh format A: position at offset 0 of the plain Vertex buffer.
-            MeshFormat format_a;
-            VertexAttribute attributes_a[] = {
-                {VertexAttributeType::Position, PixelFormat::RGBA32F},
-                {VertexAttributeType::Normal, PixelFormat::RGBA32F}};
-            format_a.emplace_vertex_stream(attributes_a);
-            // Mesh format B: position at offset 16 of the padded buffer,
-            // behind the NORMAL attribute.
-            MeshFormat format_b;
-            VertexAttribute attributes_b[] = {
-                {VertexAttributeType::Normal, PixelFormat::RGBA32F},
-                {VertexAttributeType::Position, PixelFormat::RGBA32F}};
-            format_b.emplace_vertex_stream(attributes_b);
-
-            auto img_a = device.create_image<float>(PixelStorage::BYTE4, width, height, 1, false, true);
-            auto img_b = device.create_image<float>(PixelStorage::BYTE4, width, height, 1, false, true);
-            luisa::vector<RasterMesh> meshes_a;
-            meshes_a.emplace_back(luisa::span<VertexBufferView const>{&vert_buffer_view, 1}, idx_buffer, 1, 114514);
-            luisa::vector<RasterMesh> meshes_b;
-            meshes_b.emplace_back(luisa::span<VertexBufferView const>{&padded_view, 1}, idx_buffer, 1, 114514);
-            luisa::vector<std::byte> pixels_a(pixels.size());
-            luisa::vector<std::byte> pixels_b(pixels.size());
-            stream
-                << clear_shader(img_a).dispatch(width, height)
-                << clear_shader(img_b).dispatch(width, height)
-                << depth_buffer.clear(1.0)
-                << shader(0.0f, 0.0f).draw(std::move(meshes_a), format_a, Viewport{0, 0, width, height}, state, &depth_buffer, img_a)
-                << depth_buffer.clear(1.0)
-                << shader(0.0f, 0.0f).draw(std::move(meshes_b), format_b, Viewport{0, 0, width, height}, state, &depth_buffer, img_b)
-                << img_a.copy_to(luisa::span{pixels_a})
-                << img_b.copy_to(luisa::span{pixels_b})
-                << synchronize();
-            size_t mismatch = 0;
-            for (size_t i = 0; i < pixels_a.size(); ++i) {
-                mismatch += (pixels_a[i] != pixels_b[i]) ? 1u : 0u;
-            }
-            boost::ut::expect(mismatch == 0u)
-                << luisa::format("Mesh-format probe: {} of {} bytes differ between the two mesh formats.", mismatch, pixels_a.size());
-            if (mismatch != 0u) {
-                stbi_write_png("test_raster_probe_a.png", width, height, 4, pixels_a.data(), width * 4);
-                stbi_write_png("test_raster_probe_b.png", width, height, 4, pixels_b.data(), width * 4);
-                return;
-            }
-
-            // Probe 2: same mesh/state, different color attachment format.
-            auto img_float = device.create_image<float>(PixelStorage::FLOAT4, width, height, 1, false, true);
-            luisa::vector<float> float_pixels(static_cast<size_t>(width) * height * 4u);
-            luisa::vector<RasterMesh> meshes_c;
-            meshes_c.emplace_back(luisa::span<VertexBufferView const>{&vert_buffer_view, 1}, idx_buffer, 1, 114514);
-            stream
-                << clear_shader(img_float).dispatch(width, height)
-                << depth_buffer.clear(1.0)
-                << shader(0.0f, 0.0f).draw(std::move(meshes_c), mesh_format, Viewport{0, 0, width, height}, state, &depth_buffer, img_float)
-                << img_float.copy_to(luisa::span{float_pixels})
-                << synchronize();
-            size_t float_mismatch = 0;
-            for (size_t p = 0; p < static_cast<size_t>(width) * height; ++p) {
-                for (uint c = 0; c < 4u; ++c) {
-                    auto v = float_pixels[p * 4u + c];
-                    v = std::clamp(v, 0.f, 1.f);
-                    auto as_byte = static_cast<uint8_t>(v * 255.f + 0.5f);
-                    auto diff = std::abs(static_cast<int>(as_byte) - static_cast<int>(reinterpret_cast<const uint8_t *>(pixels_a.data())[p * 4u + c]));
-                    float_mismatch += (diff > 1) ? 1u : 0u;
-                }
-            }
-            boost::ut::expect(float_mismatch == 0u)
-                << luisa::format("Attachment-format probe: {} of {} channel values differ between BYTE4 and FLOAT4 attachments.", float_mismatch, pixels_a.size());
-            if (float_mismatch != 0u) {
-                luisa::vector<uint8_t> float_as_bytes(float_pixels.size());
-                for (size_t i = 0; i < float_pixels.size(); ++i) {
-                    auto v = std::clamp(float_pixels[i], 0.f, 1.f);
-                    float_as_bytes[i] = static_cast<uint8_t>(v * 255.f + 0.5f);
-                }
-                stbi_write_png("test_raster_probe_float.png", width, height, 4, float_as_bytes.data(), width * 4);
-            }
-
-            // Probe 3: blending that keeps the previous attachment contents
-            // (dst factor Zero) must render the same image as the opaque
-            // draw. This exercises the blend render-pass path with a LOAD
-            // op and a preserved initial layout.
-            auto blend_state = state;
-            blend_state.blend_state.enable_blend = true;
-            blend_state.blend_state.prim_op = BlendWeight::One;
-            blend_state.blend_state.img_op = BlendWeight::Zero;
-            auto img_blend = device.create_image<float>(PixelStorage::BYTE4, width, height, 1, false, true);
-            luisa::vector<std::byte> pixels_blend(pixels.size());
-            luisa::vector<RasterMesh> meshes_d;
-            meshes_d.emplace_back(luisa::span<VertexBufferView const>{&vert_buffer_view, 1}, idx_buffer, 1, 114514);
-            stream
-                << clear_shader(img_blend).dispatch(width, height)
-                << depth_buffer.clear(1.0)
-                << shader(0.0f, 0.0f).draw(std::move(meshes_d), mesh_format, Viewport{0, 0, width, height}, blend_state, &depth_buffer, img_blend)
-                << img_blend.copy_to(luisa::span{pixels_blend})
-                << synchronize();
-            size_t blend_mismatch = 0;
-            for (size_t i = 0; i < pixels_a.size(); ++i) {
-                blend_mismatch += (pixels_blend[i] != pixels_a[i]) ? 1u : 0u;
-            }
-            boost::ut::expect(blend_mismatch == 0u)
-                << luisa::format("Blend probe: {} of {} bytes differ between the blended and the opaque draw.", blend_mismatch, pixels_a.size());
-            if (blend_mismatch != 0u) {
-                stbi_write_png("test_raster_probe_blend.png", width, height, 4, pixels_blend.data(), width * 4);
-            }
-        }
+#else
+        LUISA_ERROR("Interactive rasterization requires GUI support. Use --offline for the integration test.");
+#endif
         return;
     }
+
+    // Render the two indexed draws into mip 1 with a matching depth attachment.
+    auto image = device.create_image<float>(PixelStorage::BYTE4, width * 2u, height * 2u, 2u, false, true);
+    auto mip = image.view(1u);
+    luisa::vector<uint8_t> frame(mip.size_bytes());
+    draw(shader_a, format_a, view_a, mip, state, 0.f, true);
+    stream << mip.copy_to(luisa::span{frame}) << synchronize();
+    // Check the two distinct colors away from edges, even without a reference file.
+    auto red = [&](uint x, uint y) { return frame[4u * (y * width + x)]; };
+    expect(red(650u, 310u) > 170u && red(650u, 310u) < 185u) << "first indexed triangle";
+    expect(red(225u, 310u) > 70u && red(225u, 310u) < 85u) << "second indexed triangle with base vertex 3";
+    if (opts.compare_path) {
+        auto result = luisa::test::compare_with_reference_file(frame.data(), width, height, 4, *opts.compare_path);
+        LUISA_INFO("Reference comparison [test_raster] {} ({})", result.passed ? "PASSED" : "FAILED", result.message);
+        expect(result.passed) << result.message;
+    }
+
+    // Probe 1. Only the attribute order changes. The second layout must miss
+    // the shader cache and leave the first layout available for a cache hit.
+    MeshFormat format_b;
+    format_b.emplace_vertex_stream(std::array{normal, position});
+    auto shader_b = checked_compile(backend, io, false, [&] { return device.compile(kernel, format_b); });
+    auto cached_a = checked_compile(backend, io, true, compile_a);
+    if (!shader_b || !cached_a) { return; }
+    std::array<NormalFirstVertex, vertices.size()> reordered{};
+    for (auto i = 0u; i < vertices.size(); ++i) {
+        reordered[i] = {vertices[i].normal, vertices[i].position};
+    }
+    auto buffer_b = device.create_buffer<NormalFirstVertex>(reordered.size());
+    stream << buffer_b.copy_from(luisa::span{reordered});
+    auto make_target = [&](PixelStorage storage) {
+        return device.create_image<float>(storage, width, height, 1u, false, true);
+    };
+    auto a = make_target(PixelStorage::BYTE4);
+    auto b = make_target(PixelStorage::BYTE4);
+    luisa::vector<uint8_t> pixels_a(frame.size()), pixels_b(frame.size());
+    draw(cached_a, format_a, view_a, a.view(), state, 0.f, false);
+    draw(shader_b, format_b, VertexBufferView{buffer_b}, b.view(), state, 0.f, false);
+    stream << a.copy_to(luisa::span{pixels_a}) << b.copy_to(luisa::span{pixels_b}) << synchronize();
+    auto mismatches = [&](const auto &other) {
+        size_t count = 0u;
+        for (size_t i = 0u; i < pixels_a.size(); ++i) { count += pixels_a[i] != other[i]; }
+        return count;
+    };
+    auto mismatch = mismatches(pixels_b);
+    expect(mismatch == 0u) << "mesh format byte mismatches" << mismatch;
+    expect(pixels_a[(height / 2u * width + width / 2u) * 4u] > 170u) << "mesh probe must draw the triangle";
+    if (mismatch) {
+        stbi_write_png("test_raster_probe_a.png", width, height, 4, pixels_a.data(), width * 4);
+        stbi_write_png("test_raster_probe_b.png", width, height, 4, pixels_b.data(), width * 4);
+    }
+
+    // Probe 2. Reuse the same shader on FLOAT4. Allow one UNORM rounding step.
+    auto floating = make_target(PixelStorage::FLOAT4);
+    luisa::vector<float> values(frame.size());
+    draw(cached_a, format_a, view_a, floating.view(), state, 0.f, false);
+    stream << floating.copy_to(luisa::span{values}) << synchronize();
+    size_t float_mismatch = 0u;
+    for (size_t i = 0u; i < values.size(); ++i) {
+        auto v = values[i];
+        pixels_b[i] = std::isfinite(v) ? static_cast<uint8_t>(std::clamp(v, 0.f, 1.f) * 255.f + .5f) : 0u;
+        float_mismatch += !std::isfinite(v) || std::abs(int{pixels_b[i]} - int{pixels_a[i]}) > 1;
+    }
+    expect(float_mismatch == 0u) << "attachment format channel mismatches" << float_mismatch;
+    if (float_mismatch) {
+        stbi_write_png("test_raster_probe_float.png", width, height, 4, pixels_b.data(), width * 4);
+    }
+
+    // Probe 3. Source-only blending matches opaque output. Destination-only
+    // blending must leave the entire clear color intact, including covered pixels.
+    state.blend_state = {true, BlendOp::Add, BlendWeight::One, BlendWeight::Zero};
+    draw(cached_a, format_a, view_a, b.view(), state, 0.f, false);
+    stream << b.copy_to(luisa::span{pixels_b}) << synchronize();
+    auto blend_mismatch = mismatches(pixels_b);
+    expect(blend_mismatch == 0u) << "source blend byte mismatches" << blend_mismatch;
+    if (blend_mismatch) {
+        stbi_write_png("test_raster_probe_blend.png", width, height, 4, pixels_b.data(), width * 4);
+    }
+    state.blend_state = {true, BlendOp::Add, BlendWeight::Zero, BlendWeight::One};
+    draw(cached_a, format_a, view_a, b.view(), state, 0.f, false);
+    stream << b.copy_to(luisa::span{pixels_b}) << synchronize();
+    auto preserved_mismatch = std::count_if(pixels_b.begin(), pixels_b.end(), [&](uint8_t v) { return v != pixels_a.front(); });
+    expect(preserved_mismatch == 0) << "destination blend byte mismatches" << preserved_mismatch;
+    LUISA_INFO("Raster conservative={} mismatches mesh={} attachment={} blend={} preserve={}",
+               state.conservative, mismatch, float_mismatch, blend_mismatch, preserved_mismatch);
 }
 
-int main(int argc, char *argv[]) {
-    auto dc = luisa::test::create_device_from_ut(argc, argv);
-    if (!dc) {
+}// namespace
+
+int main(int argc, char **argv) {
+    auto opts = luisa::test::ImageTestOptions::parse(argc, argv);
+    MemoryBinaryIO io;
+    DeviceConfig config{.binary_io = &io};
+    auto dc = luisa::test::create_device_from_ut(argc, argv, opts.offline ? &config : nullptr, validation_enabled());
+    if (!dc) { return 0; }
+    if (!dc->device.extension<RasterExt>()) {
+        LUISA_INFO("Skipping raster test without RasterExt.");
         return 0;
     }
-    boost::ut::detail::cfg::parse_arg_with_fallback(argc, const_cast<const char**>(argv));
-    auto &device = dc->device;
-    test_raster(device);
+    "raster"_test = [&] { test_raster(dc->device, argv[1], io, opts); };
 }

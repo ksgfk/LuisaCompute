@@ -888,6 +888,7 @@ void MetalCommandEncoder::visit(CustomCommand *command) noexcept {
                 }
                 return size;
             };
+            LUISA_ASSERT(!draw->has_indirect(), "Metal XIR raster does not support indirect counts.");
             for (auto &&mesh : draw->scene()) {
                 auto vertex_buffers = mesh.vertex_buffers();
                 LUISA_ASSERT(vertex_buffers.size() == shader->mesh_format().vertex_stream_count(),
@@ -956,6 +957,8 @@ void MetalCommandEncoder::visit(CustomCommand *command) noexcept {
                                 static_cast<NS::UInteger>(mesh.vertex_offset()),
                                 index, mesh.instance_count(),
                                 mesh.base_instance());
+                        } else if constexpr (std::is_same_v<T, BufferView<uint16_t>>) {
+                            LUISA_ERROR("Metal raster draws require 32-bit indices.");
                         } else {
                             auto buffer = reinterpret_cast<MetalBuffer *>(index.handle());
                             auto buffer_size = buffer->handle()->length();

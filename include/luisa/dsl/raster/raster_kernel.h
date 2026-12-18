@@ -5,9 +5,28 @@
 #include <luisa/dsl/raster/raster_interpolation.h>
 #include <luisa/dsl/struct.h>
 #include <luisa/runtime/raster/app_data.h>
+#include <luisa/runtime/raster/vertex_attribute.h>
 LUISA_STRUCT(luisa::compute::AppData, position, normal, tangent, color, uv, vertex_id, instance_id) {};
 
+/// Match a reflected vertex input to a subset of the mesh by semantic, in field order.
+/// Use Position, Normal, Tangent, Color, UV0 through UV3, and optional
+/// uint VertexID and InstanceID fields. Normalized and float formats are
+/// read as float, signed and unsigned formats as int and uint respectively.
+#define LUISA_RASTER_VERTEX_INPUT_ATTRIBUTE(semantic) \
+    [] { \
+        static_assert(::luisa::compute::detail::valid_raster_semantic(#semantic), "Unknown raster vertex semantic: " #semantic); \
+        return ::luisa::compute::Attribute{::luisa::string{"raster_vertex"}, ::luisa::string{#semantic}}; \
+    }()
+
+#define LUISA_RASTER_VERTEX_INPUT(...)                                                   \
+    [[nodiscard]] static auto luisa_compute_member_attributes() noexcept {                \
+        return std::array{LUISA_MAP_LIST(LUISA_RASTER_VERTEX_INPUT_ATTRIBUTE, __VA_ARGS__)}; \
+    }
+
 namespace luisa::compute {
+/// A void fragment stage requires a depth/stencil attachment. With no explicit
+/// depth output it uses interpolated depth. An explicit depth output must be
+/// written on every non-discard return.
 template<typename VertCallable, typename PixelCallable>
 class RasterKernel;
 LUISA_DSL_API void check_vert_ret_type(Type const *type);

@@ -235,6 +235,8 @@ CommandAllocator::~CommandAllocator() {
     _cbuffer.destroy();
 }
 void CommandAllocator::reset(CommandQueue *queue) {
+    if (multisample_images.size() > 16u) { multisample_images.resize(16u); }
+    for (auto &entry : multisample_images) { entry.busy = false; }
     _readback_allocator.clear();
     _upload_allocator.clear();
     _default_allocator.clear();

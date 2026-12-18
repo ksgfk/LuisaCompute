@@ -15,7 +15,7 @@ public:
     // `device_address_capable` must reflect whether the VkBuffer was created
     // with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT (interop buffers do so
     // when the device enables buffer device addresses).
-    DefaultBuffer(Device *device, VkBuffer vk_buffer, VkDeviceMemory memory, size_t size_bytes, bool device_address_capable = false);
+    DefaultBuffer(Device *device, VkBuffer vk_buffer, VkDeviceMemory memory, size_t size_bytes, bool device_address_capable = false, luisa::optional<VkBufferUsageFlags2KHR> usage = luisa::nullopt);
     DefaultBuffer(DefaultBuffer &&rhs) noexcept;
     ~DefaultBuffer();
     VkBuffer vk_buffer() const override { return _buffer; }

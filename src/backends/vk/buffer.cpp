@@ -188,19 +188,16 @@ void vma_defragment(Device *device) {
 UploadBuffer::UploadBuffer(Device *device, size_t size_bytes, AccessType access,
                            bool download_destination)
     : Buffer{device, size_bytes, word_addressable_size(size_bytes),
-             device->enable_device_address()},
+             device->enable_device_address(),
+             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 (download_destination ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0u) |
+                 (device->enable_device_address() ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u)},
       _res{
           device->allocator()
               .allocate_buffer(
                   word_addressable_size(size_bytes),
-                  static_cast<VkBufferUsageFlagBits>(
-                      static_cast<uint>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT) |
-                      static_cast<uint>(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) |
-                      static_cast<uint>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) |
-                      (download_destination ? static_cast<uint>(VK_BUFFER_USAGE_TRANSFER_DST_BIT) : 0u) |
-                      (device->enable_device_address() ?
-                           static_cast<uint>(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) :
-                           0u)),
+                  static_cast<VkBufferUsageFlagBits>(*usage()),
                   access)} {
     VK_CHECK_RESULT(vmaMapMemory(
         device->allocator().allocator(),
@@ -228,7 +225,7 @@ UploadBuffer::~UploadBuffer() {
     device()->allocator().destroy_buffer(_res);
 }
 ReadbackBuffer::ReadbackBuffer(Device *device, size_t size_bytes)
-    : Buffer{device, size_bytes},
+    : Buffer{device, size_bytes, 0u, false, VK_BUFFER_USAGE_TRANSFER_DST_BIT},
       _res{
           device->allocator()
               .allocate_buffer(
@@ -301,8 +298,8 @@ void UploadBuffer::flush_range(size_t begin, size_t end) {
         begin, end - begin));
 }
 
-DefaultBuffer::DefaultBuffer(Device *device, VkBuffer vk_buffer, VkDeviceMemory memory, size_t size_bytes, bool device_address_capable)
-    : Buffer{device, size_bytes, 0u, device_address_capable} {
+DefaultBuffer::DefaultBuffer(Device *device, VkBuffer vk_buffer, VkDeviceMemory memory, size_t size_bytes, bool device_address_capable, luisa::optional<VkBufferUsageFlags2KHR> usage)
+    : Buffer{device, size_bytes, 0u, device_address_capable, usage} {
     _buffer = vk_buffer;
     _allocated_memory = memory;
     _external_allocation = true;
@@ -310,14 +307,13 @@ DefaultBuffer::DefaultBuffer(Device *device, VkBuffer vk_buffer, VkDeviceMemory 
 
 DefaultBuffer::DefaultBuffer(Device *device, size_t size_bytes, bool used_as_accel, VkBufferUsageFlagBits extra_bit)
     : Buffer{device, size_bytes, word_addressable_size(size_bytes),
-             device->enable_device_address()} {
+             device->enable_device_address(), storage_buffer_usage_flags(device, used_as_accel, extra_bit)} {
     // Shared with the dedicated-allocation `PolicyBuffer` so the pre-existing
     // VMA path and the optional-extension path can never diverge.
     auto res = device->allocator()
                    .allocate_buffer(
                        addressable_byte_size(),
-                       static_cast<VkBufferUsageFlagBits>(
-                           storage_buffer_usage_flags(device, used_as_accel, extra_bit)),
+                       static_cast<VkBufferUsageFlagBits>(*usage()),
                        AccessType::kNone);
     _buffer = res.buffer;
     _allocation = res.allocation;
@@ -358,7 +354,7 @@ DefaultBuffer::DefaultBuffer(DefaultBuffer &&rhs) noexcept
 }
 SparseBuffer::SparseBuffer(Device *device, size_t size_bytes, bool used_as_accel, VkBufferUsageFlagBits extra_bit)
     : Buffer(device, size_bytes, word_addressable_size(size_bytes),
-             device->enable_device_address()) {
+             device->enable_device_address(), storage_buffer_usage_flags(device, used_as_accel, extra_bit)) {
     auto enabled = device->enabled_features();
     auto sparse_features = detail::validate_sparse_buffer_features({.sparse_binding = enabled.sparseBinding == VK_TRUE,
                                                                     .sparse_residency_buffer =
@@ -372,16 +368,7 @@ SparseBuffer::SparseBuffer(Device *device, size_t size_bytes, bool used_as_accel
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
         .size = addressable_byte_size(),
-        .usage = static_cast<VkBufferUsageFlags>(
-            extra_bit |
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-            (device->enable_device_address() ? VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT : 0) |
-            ((device->enable_raytracing() && used_as_accel) ? (VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR) :
-                                                              0)),
+        .usage = static_cast<VkBufferUsageFlags>(*usage()),
         .queueFamilyIndexCount = 0};
     device->allocator().apply_queue_sharing(create_info);
     VK_CHECK_RESULT(vkCreateBuffer(

@@ -134,7 +134,7 @@ Device::Device(Context &&ctx, luisa::shared_ptr<DeviceInterface> &&native) noexc
     if (vk_cuda_interop) {
         exts.try_emplace(
             unordered_map_key(VkCudaInterop::name),
-            make_extension<VkCudaInteropImpl>(vk_cuda_interop));
+            make_extension<VkCudaInteropImpl>(this, vk_cuda_interop));
     }
     if (dx_hdr_ext) {
         exts.try_emplace(

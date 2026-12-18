@@ -13,6 +13,12 @@ protected:
     uint depth;
     uint mip;
     bool allowUAV;
+#ifdef LUISA_ENABLE_XIR
+    // One bit per uninitialized placed RTV/DSV mip. Fits in the padding
+    // before initState. A submitted clear or copy must survive the first draw.
+    mutable std::atomic<uint16_t> _pending_raster_mips{};
+    mutable std::atomic<bool> _typed_load_verified{};
+#endif
     mutable std::atomic<D3D12_RESOURCE_STATES> initState;
     //	vstd::unique_ptr<std::atomic<D3D12_BARRIER_LAYOUT>> layouts;
     D3D12_UNORDERED_ACCESS_VIEW_DESC GetColorUavDescBase(uint targetMipLevel) const;
@@ -33,6 +39,16 @@ public:
     TextureDimension Dimension() const { return dimension; }
     uint Depth() const { return depth; }
     uint Mip() const { return mip; }
+#ifdef LUISA_ENABLE_XIR
+    void validate_typed_load() const;
+    bool claim_raster_mip(uint level) const noexcept {
+        static_assert(D3D12_REQ_MIP_LEVELS <= 16u);
+        if (level >= D3D12_REQ_MIP_LEVELS) [[unlikely]] { return false; }
+        auto bit = static_cast<uint16_t>(1u << level);
+        if (!(_pending_raster_mips.load(std::memory_order_relaxed) & bit)) { return false; }
+        return (_pending_raster_mips.fetch_and(static_cast<uint16_t>(~bit), std::memory_order_relaxed) & bit) != 0u;
+    }
+#endif
     virtual uint GetGlobalSRVIndex(uint mipOffset = 0) const;
     virtual uint GetGlobalUAVIndex(uint mipLevel) const;
     virtual bool AllowSimulAccess() const { return false; }

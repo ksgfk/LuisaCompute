@@ -503,6 +503,17 @@ luisa_compute_add_test(test_command_reorder_bindless unit/ext/test_command_reord
 target_include_directories(test_command_reorder_bindless PRIVATE ../backends/common)
 luisa_compute_add_test(test_command_reorder_ranges unit/ext/test_command_reorder_ranges.cpp LABELS "unit;unit_ext")
 target_include_directories(test_command_reorder_ranges PRIVATE ../backends/common)
+set(_native_raster_backends "")
+if (TARGET luisa-compute-backend-dx AND TARGET luisa-compute-dxil-codegen)
+    list(APPEND _native_raster_backends dx)
+endif ()
+if (TARGET luisa-compute-backend-vk AND LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV)
+    list(APPEND _native_raster_backends vk)
+endif ()
+if (_native_raster_backends)
+    luisa_compute_add_test(benchmark_native_xir_raster benchmark/benchmark_native_xir_raster.cpp)
+endif ()
+
 # Host-only contract test for the DStorage stream-direction foundation
 # (`DStorageStreamType`, `DStorageStreamOption::type`, the conservative
 # `DStorageCapabilities::supports_download` default): no device is created,
@@ -776,6 +787,10 @@ if (LUISA_COMPUTE_ENABLE_VULKAN OR LUISA_COMPUTE_ENABLE_DX)
             LABELS "integration;integration_runtime;integration_vk" TIMEOUT 240)
     endif ()
 endif ()
+luisa_compute_add_test(test_raster_abi_plan unit/ext/test_raster_abi_plan.cpp LABELS "unit;unit_ext")
+target_include_directories(test_raster_abi_plan PRIVATE ../backends/common)
+target_link_libraries(test_raster_abi_plan PRIVATE luisa-compute-shader-abi luisa-compute-xir)
+
 luisa_compute_add_test(test_argument_block_layout unit/ext/test_argument_block_layout.cpp LABELS "unit;unit_ext")
 target_include_directories(test_argument_block_layout PRIVATE ../backends/common)
 if (APPLE)
@@ -908,6 +923,15 @@ endif ()
 # Native XIR -> DXIL compute code generator (plan 06 §2): a host-only test, so it
 # compiles shaders without a D3D12 device, without DXC and without HLSL.
 if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER AND TARGET luisa-compute-dxil-codegen)
+    luisa_compute_add_test(test_dxil_xir_raster unit/ext/test_dxil_xir_raster.cpp LABELS "unit;unit_ext;dxil;xir;raster")
+    add_test(NAME test_dxil_xir_raster_o0 COMMAND test_dxil_xir_raster)
+    set_tests_properties(test_dxil_xir_raster_o0 PROPERTIES
+            LABELS "unit;unit_ext;dxil;xir;raster" ENVIRONMENT "LUISA_DXIL_OPT_LEVEL=0")
+    target_link_libraries(test_dxil_xir_raster PRIVATE luisa-compute-dxil-codegen luisa-compute-dsl)
+    if (MSVC)
+        target_compile_options(test_dxil_xir_raster PRIVATE /bigobj)
+    endif ()
+
     luisa_compute_add_test(test_dxil_xir_codegen_core unit/ext/test_dxil_xir_codegen_core.cpp LABELS "unit;unit_ext;dxil;xir")
     target_link_libraries(test_dxil_xir_codegen_core PRIVATE
             luisa-compute-dxil-codegen
@@ -1029,6 +1053,13 @@ if (TARGET luisa-compute-spirv)
     target_link_libraries(test_spirv_ray_culling PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_xir_dialect unit/ext/test_spirv_xir_dialect.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_xir_dialect PRIVATE luisa-compute-spirv)
+    if (LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV AND TARGET luisa-compute-shader-abi)
+    luisa_compute_add_test(test_spirv_xir_raster unit/ext/test_spirv_xir_raster.cpp LABELS "unit;unit_ext;spirv;xir;raster")
+    target_link_libraries(test_spirv_xir_raster PRIVATE luisa-compute-spirv luisa-compute-shader-abi)
+    add_test(NAME test_spirv_xir_raster_o0 COMMAND test_spirv_xir_raster)
+    set_tests_properties(test_spirv_xir_raster_o0 PROPERTIES
+            LABELS "unit;unit_ext;spirv;xir;raster" ENVIRONMENT "LUISA_SPIRV_OPT_LEVEL=0")
+    endif ()
     luisa_compute_add_test(test_spirv_undefined unit/ext/test_spirv_undefined.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_undefined PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_handoff_boundaries unit/ext/test_spirv_handoff_boundaries.cpp LABELS "unit;unit_ext;spirv")
@@ -1576,6 +1607,15 @@ if (TARGET luisa-compute-backend-cuda)
     target_include_directories(test_texture_direct_sample PRIVATE ../backends/cuda ${CUDAToolkit_INCLUDE_DIRS})
     target_compile_definitions(test_texture_direct_sample PRIVATE LUISA_TEST_CUDA_WHITEBOX=1)
 endif ()
+if (TARGET luisa-compute-backend-dx AND TARGET luisa-compute-dxil-codegen)
+    add_test(NAME test_direct_texture_sampling_dx COMMAND test_direct_texture_sampling dx)
+    add_test(NAME test_direct_texture_sampling_enhanced_dx COMMAND test_direct_texture_sampling dx --enhanced-barriers)
+    add_test(NAME test_texture_direct_sample_dx COMMAND test_texture_direct_sample dx)
+    set_tests_properties(test_direct_texture_sampling_dx test_direct_texture_sampling_enhanced_dx
+            test_texture_direct_sample_dx PROPERTIES
+            LABELS "integration;integration_runtime;integration_dx"
+            ENVIRONMENT "LUISA_DX_REQUIRE_NATIVE_XIR_DXIL=1" TIMEOUT 240)
+endif ()
 luisa_compute_add_test(test_pbrt_curve_parser  unit/runtime/test_pbrt_curve_parser.cpp LABELS "unit;unit_runtime")
 luisa_compute_add_test(test_texture_io          unit/runtime/test_texture_io.cpp)
 if (TARGET luisa-compute-backend-metal4)
@@ -1911,7 +1951,8 @@ luisa_compute_add_test(test_xir_verifier    unit/xir/test_xir_verifier.cpp    LA
 luisa_compute_add_test(test_xir_translators unit/xir/test_xir_translators.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_interchange unit/xir/test_xir_interchange.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir2ast_translators unit/xir/test_xir2ast_translators.cpp LABELS "unit;unit_xir")
-luisa_compute_add_test(test_xir_passes unit/xir/test_xir_passes.cpp LABELS "unit;unit_xir")
+luisa_compute_add_test(test_xir_passes      unit/xir/test_xir_passes.cpp      LABELS "unit;unit_xir")
+target_include_directories(test_xir_passes PRIVATE ../backends/common)
 luisa_compute_add_test(test_assume_simplify unit/xir/test_assume_simplify.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_cvp unit/xir/test_cvp.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_constraint_elimination unit/xir/test_constraint_elimination.cpp LABELS "unit;unit_xir")
@@ -2101,6 +2142,41 @@ luisa_compute_add_test(test_xir_pass_remediation unit/xir/test_xir_pass_remediat
 # Run manually: ./<test_name> <backend>
 # =============================================================================
 
+if (_native_raster_backends)
+    luisa_compute_add_test(test_native_xir_raster_rejections unit/runtime/test_native_xir_raster_rejections.cpp)
+    if (NOT LUISA_COMPUTE_USE_SYSTEM_REPROC)
+        target_link_libraries(test_native_xir_raster_rejections PRIVATE reproc++)
+    endif ()
+    set(_native_raster_suites test_native_xir_raster test_native_xir_raster_states
+            test_native_xir_raster_resources test_imgui_raster_offline test_raster)
+    foreach (suite IN LISTS _native_raster_suites)
+        luisa_compute_add_test(${suite} integration/runtime/${suite}.cpp)
+    endforeach ()
+    if ("vk" IN_LIST _native_raster_backends)
+        target_link_libraries(test_native_xir_raster_states PRIVATE luisa-compute-ext-volk)
+        target_link_libraries(test_native_xir_raster_rejections PRIVATE luisa-compute-ext-volk)
+    endif ()
+    foreach (backend IN LISTS _native_raster_backends)
+        if (backend STREQUAL "dx")
+            set(guard LUISA_DX_REQUIRE_NATIVE_XIR_DXIL)
+        else ()
+            set(guard LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV)
+        endif ()
+        foreach (suite IN LISTS _native_raster_suites ITEMS test_native_xir_raster_rejections)
+            if (suite STREQUAL "test_raster")
+                add_test(NAME ${suite}_${backend} COMMAND ${suite} ${backend} --offline)
+            else ()
+                add_test(NAME ${suite}_${backend} COMMAND ${suite} ${backend})
+            endif ()
+            set_tests_properties(${suite}_${backend} PROPERTIES
+                    LABELS "integration;integration_runtime;integration_${backend}"
+                    ENVIRONMENT "${guard}=1" TIMEOUT 240)
+        endforeach ()
+    endforeach ()
+elseif (TARGET luisa-compute-backend-vk)
+    luisa_compute_add_test(test_imgui_raster_offline integration/runtime/test_imgui_raster_offline.cpp)
+endif ()
+
 # --- integration/runtime: standalone tests ---
 luisa_compute_add_test(test_device_debugger integration/runtime/test_device_debugger.cpp)
 luisa_compute_add_test(test_function_debugger integration/runtime/test_function_debugger.cpp)
@@ -2177,7 +2253,7 @@ foreach (_dx_codegen_path_source IN ITEMS
         integration/runtime/test_dx_xir_codegen_path.cpp)
     if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_dx_codegen_path_source}")
         luisa_compute_add_test(test_dx_xir_codegen_path ${_dx_codegen_path_source}
-                LABELS "unit;unit_runtime;dx")
+                LABELS "integration;integration_runtime;integration_dx" ARGS dx)
         target_include_directories(test_dx_xir_codegen_path PRIVATE
                 ../backends/common ../backends/dx)
         target_link_libraries(test_dx_xir_codegen_path PRIVATE
@@ -2326,8 +2402,6 @@ luisa_compute_add_test(test_imgui_compute_offline integration/runtime/test_imgui
 
 # --- integration/runtime: DX-only tests ---
 if (LUISA_COMPUTE_ENABLE_DX)
-      luisa_compute_add_test(test_raster integration/runtime/test_raster.cpp)
-      luisa_compute_add_test(test_imgui_raster_offline integration/runtime/test_imgui_raster_offline.cpp)
     luisa_compute_add_test(test_memory_compact integration/runtime/test_memory_compact.cpp)
     # test_work_graph disabled: work_graph headers not yet available
     # luisa_compute_add_test(test_work_graph      integration/runtime/test_work_graph.cpp     ARGS dx)
@@ -2662,14 +2736,16 @@ endif ()
 # layers), load the unpatched SDK dxcompiler.dll themselves and self-skip when
 # no NVIDIA adapter is present, so they are built but never CTest-registered.
 if (WIN32)
-    foreach (_repro_test IN ITEMS
-            test_repro_nv_undef_const_array
-            test_repro_nv_rayquery_pso)
-        luisa_compute_add_test(${_repro_test} repro/${_repro_test}.cpp)
-        target_include_directories(${_repro_test} PRIVATE ../backends/common/hlsl)
-        target_link_libraries(${_repro_test} PRIVATE d3d12 dxgi dxguid)
-    endforeach ()
-    unset(_repro_test)
+    if (TARGET luisa-compute-hlsl-codegen)
+        foreach (_repro_test IN ITEMS
+                test_repro_nv_undef_const_array
+                test_repro_nv_rayquery_pso)
+            luisa_compute_add_test(${_repro_test} repro/${_repro_test}.cpp)
+            target_include_directories(${_repro_test} PRIVATE ../backends/common/hlsl)
+            target_link_libraries(${_repro_test} PRIVATE d3d12 dxgi dxguid)
+        endforeach ()
+        unset(_repro_test)
+    endif ()
     # End-to-end DSL companion of the RayQuery PSO repro (takes a backend arg).
     if (LUISA_COMPUTE_ENABLE_DX)
         luisa_compute_add_test(test_repro_nv_rayquery_dsl repro/test_repro_nv_rayquery_dsl.cpp)

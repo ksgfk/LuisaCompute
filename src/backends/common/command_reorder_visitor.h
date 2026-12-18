@@ -2090,14 +2090,16 @@ public:
                         buffer_range(v.offset(), v.size()),
                         false);
                 }
-                auto &&i = mesh.index();
-                if (i.index() == 0) {
-                    auto idx = luisa::get<0>(i);
-                    add_dispatch_handle(
-                        idx.handle(),
-                        ResourceType::Buffer,
-                        buffer_range(idx.offset_bytes(), idx.size_bytes()),
-                        false);
+                luisa::visit([&]<typename T>(const T &index) noexcept {
+                    if constexpr (is_buffer_view_v<T>) {
+                        add_dispatch_handle(index.handle(), ResourceType::Buffer,
+                                            buffer_range(index.offset_bytes(), index.size_bytes()), false);
+                    }
+                }, mesh.index());
+                if (mesh.indirect()) {
+                    auto counts = mesh.indirect_counts();
+                    add_dispatch_handle(counts.handle, ResourceType::Buffer,
+                                        buffer_range(counts.offset, counts.size), false);
                 }
             }
         });

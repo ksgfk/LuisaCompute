@@ -138,7 +138,7 @@ The backend also logs one line per negotiated extension at device creation.
 | `VK_KHR_present_mode_fifo_latest_ready` | Tear-free "latest ready frame" mode selected when the surface reports it and vsync was requested. | The previously selected present mode. |
 | `VK_KHR_surface_maintenance1` / `VK_KHR_swapchain_maintenance1` | Present-mode/scaling capability queries and `VkSwapchainPresentModesCreateInfoKHR`/scaling create-info gating. | `vkGetPhysicalDeviceSurfacePresentModesKHR` and the previous create-info. |
 | `VK_EXT_present_timing` | Negotiated and reported, but the present chain cannot carry `VkPresentTimingsInfoEXT` until the public API delivers per-frame timing; see the in-code `kPublicApiDeliversPresentTiming`. | No timing feedback. |
-| `VK_EXT_multisampled_render_to_swapchain` | Negotiated; wiring needs the raster MSAA path. | Explicit MSAA attachments. |
+| `VK_EXT_multisampled_render_to_swapchain` | Needs swapchain flags and multisampled rendering to a single-sampled swapchain image. | Explicit offscreen MSAA attachments. |
 
 ### Shader capabilities
 
@@ -231,15 +231,51 @@ that decision from the primitive index. Three boundaries:
 
 ### Rasterization
 
-`VK_EXT_primitive_restart_index`, `VK_KHR_depth_clamp_zero_one`,
-`VK_EXT_custom_resolve`, `VK_EXT_fragment_density_map_offset`,
-`VK_KHR_pipeline_library_group_handles` and
-`VK_EXT_multisampled_render_to_swapchain` are planned in
-`src/backends/vk/raster_extension_plan.h`, which decides between dynamic and
-static pipeline state, maps depth-clamp ranges, builds the render-pass end info
-and rounds fragment-density offsets to the reported granularity. Adopting a plan
-requires a field on the raster command/state API; until then the static pipeline
-state and the previous render pass are used.
+DX12 and Vulkan native XIR vertex stages accept `AppData` or a reflected
+input with explicit semantics. For example, a position in `RG32F` and a
+label in `R32UInt` can be declared in either field order.
+
+```cpp
+struct VertexInput {
+    uint32_t label;
+    luisa::float2 xy;
+    LUISA_RASTER_VERTEX_INPUT(UV1, Position)
+};
+LUISA_STRUCT(VertexInput, label, xy) {};
+```
+
+List one semantic for every field. Use each mesh attribute exactly once.
+The field width and numeric type must match the vertex format. Float and
+normalized attributes use 32-bit floats. Signed and unsigned integers
+retain their values in 32-bit integer fields. Optional `VertexID` and
+`InstanceID` fields are unsigned scalars.
+
+Use `RasterMesh::set_indirect_counts` with a one-element `BufferView<uint2>`
+for GPU-generated vertex or index count and instance count, in that order.
+The producer must keep these counts within the declared mesh capacities.
+Either count can be zero. The mesh supplies the vertex offset, base instance
+and object ID. Nonzero indirect base instances on Vulkan require the enabled
+`drawIndirectFirstInstance` feature. A scene can mix direct and indirect
+meshes, including 16-bit and 32-bit index views. DX12 and Vulkan build the
+native command on the GPU without a host readback.
+
+Native XIR offscreen MSAA is available on DX12 and Vulkan. Choose a supported
+`RasterState::sample_count` of 2, 4 or 8 for a color-only scene. Each nonempty
+draw clears its temporary color attachments to zero, draws all meshes, then
+averages the samples into each entire destination mip. Blending operates
+between meshes in the same scene. A subsequent multisampled scene starts
+with a fresh clear. The default sample count of 1 preserves the existing
+contents of the supplied targets.
+
+Multisampled draws require floating-point or normalized color formats.
+Integer targets, depth or stencil attachments, fragment depth outputs and
+unsupported sample counts fail validation. The Vulkan path uses ordinary
+render-pass resolve attachments and requires no optional resolve extension.
+
+The remaining optional paths in `src/backends/vk/raster_extension_plan.h`
+cover depth clamping, primitive restart indices, custom resolve, density-map
+offsets, ray tracing pipeline-library handles and multisampled swapchain
+rendering. The public raster API uses list topologies with restart disabled.
 
 ### Maintenance
 

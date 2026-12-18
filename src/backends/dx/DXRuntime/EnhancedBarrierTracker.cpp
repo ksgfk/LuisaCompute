@@ -25,7 +25,7 @@ static constexpr D3D12_BARRIER_SYNC BarrierSyncMap[] = {
     D3D12_BARRIER_SYNC_RENDER_TARGET,                                                                     //  RenderTarget
     D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,                                           // AccelInstanceBuffer
     static_cast<D3D12_BARRIER_SYNC>(D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING),// RasterRead
-    static_cast<D3D12_BARRIER_SYNC>(D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING),//RasterAccelRead
+    D3D12_BARRIER_SYNC_ALL_SHADING,                                                                      // RasterAccelRead
     static_cast<D3D12_BARRIER_SYNC>(D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING),//RasterUAV
     D3D12_BARRIER_SYNC_VIDEO_ENCODE,                                                                      //VideoEncodeRead,
     D3D12_BARRIER_SYNC_VIDEO_ENCODE,                                                                      //VideoEncodeWrite,
@@ -112,6 +112,13 @@ static std::pair<D3D12_BARRIER_ACCESS, D3D12_BARRIER_LAYOUT> combine(
         layout = second.second;
     } else {
         access = first.first | second.first;
+        // DEPTH_STENCIL_READ alone does not permit SRV access. The direct
+        // queue's generic read layout supports both uses concurrently.
+        if (access & D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ) {
+            layout = access == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ ?
+                         D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ :
+                         D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ;
+        }
     }
     return {access, layout};
 }
@@ -188,7 +195,7 @@ void EnhancedBarrierTracker::SetRes(
                     current_range.access,
                     // vec.init_access,
                     D3D12_BARRIER_ACCESS_COMMON,
-                    true,
+                    false,
                     true};
                 if (ite.value().referenced_by_readonly_cache) {
                     ++_readonly_cache_epoch;
@@ -198,6 +205,14 @@ void EnhancedBarrierTracker::SetRes(
                 LUISA_DEBUG_ASSERT(resRange.index() == 1);
                 auto current_level = resRange.template get<1>();
                 auto &tex_range = vec[current_level];
+                tex_range.level_inited = true;
+                tex_range.first_time = false;
+                if (auto view = res.try_get<TexView>()) {
+                    auto format = view->tex->Format();
+                    if (format == GFXFormat_D24_UNorm_S8_UInt || format == GFXFormat_D32_Float_S8X24_UInt) {
+                        tex_range.plane_count = 2u;
+                    }
+                }
                 tex_range.before_sync = sync;
                 tex_range.before_access = access;
                 tex_range.before_layout = layout;
@@ -589,6 +604,14 @@ void EnhancedBarrierTracker::Record(
                 auto current_level = resRange.template get<1>();
                 auto &tex_range = vec[current_level];
                 if (!tex_range.level_inited) {
+                    // A DSV uses both depth and stencil. Their layouts must
+                    // also agree on a later SRV transition and on restore.
+                    if (auto view = res.try_get<TexView>()) {
+                        auto format = view->tex->Format();
+                        if (format == GFXFormat_D24_UNorm_S8_UInt || format == GFXFormat_D32_Float_S8X24_UInt) {
+                            tex_range.plane_count = 2u;
+                        }
+                    }
                     tex_range.before_sync = init_sync;
                     tex_range.before_access = init_access;
                     tex_range.before_layout = init_layout;
@@ -599,6 +622,8 @@ void EnhancedBarrierTracker::Record(
                 tex_range.after_sync |= sync;
                 // tex_range.after_access |= access;
                 if ((access & (D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                               D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+                               D3D12_BARRIER_ACCESS_RESOLVE_SOURCE |
                                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE)) != 0) {
                     allow_simul_access = false;
                 }
@@ -609,6 +634,11 @@ void EnhancedBarrierTracker::Record(
                     dual_write_combined);
                 if (dual_write_combined) {
                     tex_range.after_sync = D3D12_BARRIER_SYNC_ALL;
+                }
+                constexpr auto combined = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+                if (((tex_range.after_access | access) & combined) == combined) {
+                    LUISA_ASSERT(allow_simul_access, "Sampling and writing the same mip requires a simultaneous-access texture.");
+                    result = {combined, D3D12_BARRIER_LAYOUT_COMMON};
                 }
                 tex_range.after_access = result.first;
                 tex_range.after_layout = result.second;
@@ -640,7 +670,10 @@ void EnhancedBarrierTrackerImpl::UpdateResourceState(Resource const *resPtr, Res
         auto &vec = state.layer_states.get<1>();
         for (auto idx : vstd::range(vec.size())) {
             auto &i = vec[idx];
-            if (!i.level_require_update) continue;
+            if (!i.level_require_update) {
+                is_write |= (i.before_access & detail::write_access) != 0;
+                continue;
+            }
             i.level_require_update = false;
             D3D12_TEXTURE_BARRIER &barrier = texBarriers.emplace_back();
             i.after_layout = detail::filter_layout(i.after_layout, i.after_access);
@@ -657,7 +690,7 @@ void EnhancedBarrierTrackerImpl::UpdateResourceState(Resource const *resPtr, Res
                 .FirstArraySlice = 0,
                 .NumArraySlices = 1,
                 .FirstPlane = 0,
-                .NumPlanes = 1};
+                .NumPlanes = i.plane_count};
             is_write |= (barrier.AccessAfter & detail::write_access) != 0;
             i.before_sync = i.after_sync;
             i.after_sync = D3D12_BARRIER_SYNC_NONE;
@@ -703,6 +736,28 @@ void EnhancedBarrierTrackerImpl::UpdateState(BarrierCallback *cmdBuffer) {
         cmdBuffer->Barrier(barriers.size(), barriers.data());
     }
 }
+void EnhancedBarrierTracker::restore_for_split(BarrierCallback *cmdBuffer) {
+    // RestoreState drops all tracked objects, including allocator-owned
+    // scratch. Only states actually restored to an external contract become
+    // inputs to the next list. Do not replay the submission's before_states.
+    luisa::vector<ResotreStates> resumed;
+    for (auto &entry : restoreStates) {
+        auto state = frameStates.find(entry.first);
+        if (!state) { continue; }
+        if (auto levels = state.value().layer_states.try_get<vstd::vector<TextureRange>>()) {
+            for (auto level = 0u; level < levels->size(); ++level) {
+                if (!(*levels)[level].level_inited) { continue; }
+                auto &item = resumed.emplace_back(entry.second);
+                if (auto view = item.res.try_get<TexView>()) { view->level = level; }
+            }
+        } else {
+            resumed.emplace_back(entry.second);
+        }
+    }
+    RestoreState(cmdBuffer);
+    for (auto &item : resumed) { SetRes(item.res, item.sync, item.access, item.layout); }
+}
+
 void EnhancedBarrierTrackerImpl::RestoreState(BarrierCallback *cmdBuffer) {
     current_update_states.clear();
     writeStateMap.clear();
@@ -749,7 +804,7 @@ void EnhancedBarrierTrackerImpl::RestoreState(BarrierCallback *cmdBuffer) {
                     .FirstArraySlice = 0,
                     .NumArraySlices = 1,
                     .FirstPlane = 0,
-                    .NumPlanes = 1};
+                    .NumPlanes = i.plane_count};
                 if (iter) {
                     auto &v = iter.value();
                     barrier.SyncAfter = v.sync;

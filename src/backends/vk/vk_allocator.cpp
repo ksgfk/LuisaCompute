@@ -124,7 +124,8 @@ AllocatedImage VkAllocator::allocate_image(
     uint3 size,
     uint mip_level,
     VkImageUsageFlags usage,
-    detail::ImageTilingPolicy tiling_policy) {
+    detail::ImageTilingPolicy tiling_policy,
+    VkSampleCountFlagBits samples) {
     VkImageCreateInfo image_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = dimension,
@@ -135,7 +136,7 @@ AllocatedImage VkAllocator::allocate_image(
             .depth = size.z},
         .mipLevels = mip_level,
         .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .samples = samples,
         .usage = usage,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     apply_queue_sharing(image_info);

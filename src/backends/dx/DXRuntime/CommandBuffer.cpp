@@ -133,15 +133,16 @@ void CommandBufferBuilder::dispatch_compute(
         c->Dispatch(dispId.x, dispId.y, dispId.z);
     }
 }
-void CommandBufferBuilder::set_raster_shader(
-    Shader const *s,
-    ID3D12PipelineState *state,
-    vstd::span<const BindProperty> resources) {
+void CommandBufferBuilder::set_raster_pipeline(Shader const *s, ID3D12PipelineState *state) {
     auto c = _cb->cmd_list();
-    c->SetGraphicsRootSignature(s->root_sig());
-    c->SetPipelineState(state);
-    _bound_pso = state;
-    set_raster_resources(s, resources);
+    if (_bound_graphics_root_sig != s->root_sig()) {
+        c->SetGraphicsRootSignature(s->root_sig());
+        _bound_graphics_root_sig = s->root_sig();
+    }
+    if (_bound_pso != state) {
+        c->SetPipelineState(state);
+        _bound_pso = state;
+    }
 }
 void CommandBufferBuilder::dispatch_compute_indirect(
     ComputeShader const *cs,
@@ -258,6 +259,11 @@ void CommandBufferBuilder::copy_buffer_texture(
     destLocation.SubresourceIndex = targetMip;
     destLocation.pResource = texture->GetResource();
     if (ope == BufferTextureCopy::BufferToTexture) {
+#ifdef LUISA_ENABLE_XIR
+        if (startCoord.x == 0 && startCoord.y == 0 && startCoord.z == 0 && size.x == std::max(1u, texture->Width() >> targetMip) && size.y == std::max(1u, texture->Height() >> targetMip) && size.z == std::max(1u, texture->Depth() >> targetMip)) {
+            texture->claim_raster_mip(targetMip);
+        }
+#endif
         c->CopyTextureRegion(
             &destLocation,
             startCoord.x, startCoord.y, startCoord.z,
@@ -295,6 +301,9 @@ void CommandBufferBuilder::copy_texture(
     D3D12_TEXTURE_COPY_LOCATION destLocation;
     destLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     destLocation.SubresourceIndex = destSlice * dest->Mip() + destMipLevel;
+#ifdef LUISA_ENABLE_XIR
+    dest->claim_raster_mip(destMipLevel);
+#endif
     sourceLocation.pResource = source->GetResource();
     destLocation.pResource = dest->GetResource();
     _cb->_cmd_list->CopyTextureRegion(
@@ -344,10 +353,10 @@ CommandBufferBuilder::~CommandBufferBuilder() {
 CommandBufferBuilder::CommandBufferBuilder(CommandBufferBuilder &&v)
     : _cb(v._cb),
       _bound_compute_root_sig(v._bound_compute_root_sig),
+      _bound_graphics_root_sig(v._bound_graphics_root_sig),
       _bound_pso(v._bound_pso) {
     v._cb = nullptr;
-    v._bound_compute_root_sig = nullptr;
-    v._bound_pso = nullptr;
+    v.reset_pipeline_state();
 }
 
 CommandBuffer::~CommandBuffer() {

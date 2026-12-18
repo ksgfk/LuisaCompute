@@ -50,15 +50,14 @@ IndirectCopyCommandBuffer::IndirectCopyCommandBuffer(
     : Buffer{device,
              indirect_copy_command_buffer_detail::indirect_copy_array_size(capacity),
              indirect_copy_command_buffer_detail::indirect_copy_array_size(capacity),
-             device != nullptr && device->enable_device_address()},
+             device != nullptr && device->enable_device_address(),
+             indirect_copy_command_buffer_detail::indirect_copy_usage(device != nullptr && device->enable_device_address())},
       _capacity{capacity} {
     LUISA_ASSERT(device != nullptr,
                  "A Vulkan indirect copy command array needs a live device.");
     _allocation = device->allocator().allocate_buffer(
         byte_size(),
-        static_cast<VkBufferUsageFlagBits>(
-            indirect_copy_command_buffer_detail::indirect_copy_usage(
-                device_address_capable())),
+        static_cast<VkBufferUsageFlagBits>(*usage()),
         AccessType::kUpload);
     VK_CHECK_RESULT(vmaMapMemory(
         device->allocator().allocator(),

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/runtime/raster/raster_state.h>
 #include <luisa/runtime/raster/raster_scene.h>
@@ -27,6 +28,7 @@ private:
     // `NativeShaderDispatchCommand`. `_native_shader` is the discriminator: it
     // is false for every DSL raster draw, which keeps that path byte-identical.
     bool _native_shader{false};
+    bool _indirect{false};
     luisa::vector<Usage> _argument_usages;
 
 public:
@@ -42,7 +44,8 @@ public:
                            MeshFormat const *mesh_format) noexcept
         : ShaderDispatchCommandBase{
               shader_handle, std::move(argument_buffer), argument_count},
-          _rtv_texs{rtv_textures}, _rtv_count{rtv_count}, _dsv_tex{dsv_texture}, _scene{std::move(scene)}, _viewport{viewport}, _mesh_format{mesh_format}, _raster_state{raster_state} {
+          _rtv_texs{rtv_textures}, _rtv_count{rtv_count}, _dsv_tex{dsv_texture}, _viewport{viewport}, _mesh_format{mesh_format}, _raster_state{raster_state} {
+        set_scene(std::move(scene));
     }
 
 public:
@@ -54,12 +57,21 @@ public:
         _dsv_tex = dsv_tex;
     }
     void set_scene(luisa::vector<RasterMesh> &&scene) noexcept {
+        _indirect = std::any_of(scene.begin(), scene.end(), [](auto &mesh) { return mesh.indirect(); });
+        LUISA_ASSERT(!_native_shader || !_indirect, "Indirect draws require native XIR raster shaders.");
         _scene = std::move(scene);
+    }
+    [[nodiscard]] bool has_indirect() const noexcept { return _indirect; }
+    void validate_legacy_raster_state() const noexcept {
+        LUISA_ASSERT(!_raster_state.conservative, "Conservative rasterization requires native XIR raster shaders.");
+        LUISA_ASSERT(!_indirect, "Indirect draws require native XIR raster shaders.");
+        LUISA_ASSERT(_raster_state.sample_count == 1u, "Multisampling requires native XIR raster shaders.");
     }
     // Marks this draw as native-shader backed and adopts its declared usages
     // (one per non-uniform resource argument). Called by
     // `NativeShaderLauncher::draw()`; a DSL raster draw never calls it.
     void set_native_shader(luisa::vector<Usage> &&argument_usages) noexcept {
+        validate_legacy_raster_state();
         _native_shader = true;
         _argument_usages = std::move(argument_usages);
     }
@@ -76,6 +88,7 @@ public:
         return luisa::span{_scene};
     }
     [[nodiscard]] auto steal_scene() noexcept {
+        _indirect = false;
         return std::move(_scene);
     }
     [[nodiscard]] auto const &mesh_format() const noexcept {

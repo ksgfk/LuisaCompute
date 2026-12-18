@@ -4,8 +4,8 @@
 namespace lc::dx {
 class Buffer : public Resource {
 protected:
-    static D3D12_SHADER_RESOURCE_VIEW_DESC GetColorSrvDescBase(uint64 offset, uint64 byteSize, bool isRaw);
-    static D3D12_UNORDERED_ACCESS_VIEW_DESC GetColorUavDescBase(uint64 offset, uint64 byteSize, bool isRaw);
+    D3D12_SHADER_RESOURCE_VIEW_DESC GetColorSrvDescBase(uint64 offset, uint64 byteSize, bool isRaw) const;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC GetColorUavDescBase(uint64 offset, uint64 byteSize, bool isRaw) const;
 
 public:
     Buffer(Device *device);
@@ -15,6 +15,7 @@ public:
     virtual vstd::optional<D3D12_UNORDERED_ACCESS_VIEW_DESC> GetColorUavDesc(uint64 offset, uint64 byteSize, bool isRaw = false) const { return {}; }
     virtual D3D12_GPU_VIRTUAL_ADDRESS GetAddress() const = 0;
     virtual uint64 GetByteSize() const = 0;
+    [[nodiscard]] uint64 view_word_count(uint64 offset, uint64 size) const;
     virtual ~Buffer() override;
     Buffer(Buffer &&) = default;
     KILL_COPY_CONSTRUCT(Buffer)

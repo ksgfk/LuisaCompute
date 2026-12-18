@@ -9,6 +9,7 @@
 // The binding metadata is target-neutral: it lives in `common/shader_abi`,
 // not in the legacy HLSL codegen module.
 #include "../../common/shader_abi/shader_property.h"
+#include "../../common/dxil/descriptor_abi.h"
 
 namespace lc::dx {
 
@@ -22,6 +23,12 @@ struct SavedArgument {
     // Native direct textures with an argument-block trailer store their view
     // base mip in that word. Legacy HLSL textures leave this false.
     bool has_texture_base_level{false};
+    // Low two bits: no sampling, mip-chain sampling, or only explicit LOD zero.
+    // Bit 2 requires a typed load through the UAV at binding time.
+    uint8_t sampled_texture{};
+    [[nodiscard]] bool valid_texture_access() const noexcept {
+        return tag == Type::Tag::TEXTURE ? dxil::texture_access::valid(sampled_texture) : sampled_texture == 0u;
+    }
     uint struct_size{0u};
 
     SavedArgument() = default;
@@ -159,13 +166,9 @@ namespace detail {
                 ++prop_idx;
             } break;
             case Type::Tag::TEXTURE: {
-                if (prop_idx >= n) { return ~size_t{0}; }
-                auto const t = properties[prop_idx].type;
-                if (t != shader_abi::ShaderVariableType::SRVTextureHeap &&
-                    t != shader_abi::ShaderVariableType::UAVTextureHeap) {
-                    return ~size_t{0};
-                }
-                ++prop_idx;
+                using Kind = shader_abi::ShaderVariableType;
+                if (arg.var_usage != Usage::WRITE && (prop_idx >= n || properties[prop_idx++].type != Kind::SRVTextureHeap)) { return ~size_t{0}; }
+                if ((arg.var_usage == Usage::WRITE || arg.var_usage == Usage::READ_WRITE) && (prop_idx >= n || properties[prop_idx++].type != Kind::UAVTextureHeap)) { return ~size_t{0}; }
             } break;
             case Type::Tag::BINDLESS_ARRAY: {
                 if (prop_idx >= n) { return ~size_t{0}; }

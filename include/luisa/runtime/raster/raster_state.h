@@ -106,6 +106,9 @@ struct BlendState {
     BlendOp op{BlendOp::Add};
     BlendWeight prim_op{BlendWeight::Zero};
     BlendWeight img_op{BlendWeight::One};
+    // Bit i enables blending on color attachment i when enable_blend is set.
+    // Unselected attachments still receive the shader output.
+    uint8_t target_mask{0xffu};
 };
 
 struct DepthState {
@@ -140,7 +143,13 @@ struct RasterState {
     bool front_counter_clockwise{false};
     // Clip pixel that depth not in range [0, 1]
     bool depth_clip{true};
+    // Solid triangles only. Query "conservative_raster" first.
     bool conservative{false};
+    // Native XIR on DX12 and Vulkan. One sample preserves the attachments.
+    // At 2, 4 or 8 samples each nonempty scene starts with zeroed temporary
+    // color targets and resolves the whole mip to the supplied images.
+    // Only floating-point and normalized colors without depth/stencil.
+    uint8_t sample_count{1u};
 };
 
 // Make raster state hash-able

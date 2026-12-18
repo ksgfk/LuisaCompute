@@ -1,31 +1,16 @@
-// Offline validation of the ImGuiWindow rasterization mesh layout and shaders,
-// without a swapchain (DX present is unavailable in this environment). Mirrors
-// the GUIMeshVertex / GUIVarying packing and the vertex/pixel stages in
-// src/gui/imgui_window.cpp. Backends without the raster extension are skipped,
-// exactly as ImGuiWindow falls back to ray tracing there.
+// Mirror ImGuiWindow's vertex layout, projection and pixel clipping without a swapchain.
 #include "ut/ut.hpp"
-#include "test_device.h"
+#include "native_xir_raster.h"
 #include <luisa/core/logging.h>
-#include <luisa/runtime/stream.h>
-#include <luisa/runtime/rhi/command.h>
-#include <luisa/runtime/bindless_array.h>
-#include <luisa/dsl/sugar.h>
-#include <luisa/dsl/raster/raster_kernel.h>
-#include <luisa/runtime/raster/raster_shader.h>
-#include <luisa/runtime/raster/raster_scene.h>
-#include <luisa/runtime/raster/raster_state.h>
-#include <luisa/runtime/raster/vertex_attribute.h>
-#include <luisa/backends/ext/raster_ext.hpp>
-#include <array>
-using namespace luisa;
-using namespace luisa::compute;
-using namespace boost::ut;
 
 struct alignas(16u) GUIMeshVertex {
     float4 position;
     float4 normal;
     float4 tangent;
     float4 color;
+#ifdef LUISA_ENABLE_XIR
+    LUISA_RASTER_VERTEX_INPUT(Position, Normal, Tangent, Color)
+#endif
 };
 static_assert(sizeof(GUIMeshVertex) == 64u);
 
@@ -39,34 +24,12 @@ struct GUIVarying {
     float2 screen;
 };
 
-LUISA_STRUCT(GUIMeshVertex, position, normal, tangent, color) {
-    [[nodiscard]] auto pixel() const noexcept { return position.xy(); }
-    [[nodiscard]] auto clip_min() const noexcept { return normal.xy(); }
-    [[nodiscard]] auto clip_max() const noexcept { return make_float2(normal.z, normal.w); }
-    [[nodiscard]] auto tex_uv() const noexcept { return tangent.xy(); }
-    [[nodiscard]] auto tex_id() const noexcept { return tangent.z; }
-    [[nodiscard]] auto rgba() const noexcept { return color; }
-};
+LUISA_STRUCT(GUIMeshVertex, position, normal, tangent, color) {};
 LUISA_STRUCT(GUIVarying, position, uv, color, clip_min, clip_max, tex_id, screen) {};
 
-int main(int argc, char *argv[]) {
-    auto dc = luisa::test::create_device_from_ut(argc, argv);
-    if (!dc) { return 0; }
-    auto &device = dc->device;
+template<typename Vertex>
+static void test_imgui_raster(Device &device, const char *name) {
     constexpr uint w = 64u, h = 64u;
-
-    // Only backends that expose the raster extension can run this test. The
-    // mirrored ImGuiWindow raster pipeline is unreachable without it (the window
-    // falls back to ray tracing, see _rasterization_possible in
-    // src/gui/imgui_window.cpp) and the raster entry points fail closed, so skip
-    // here as well instead of requesting a pipeline the backend cannot create.
-    if (device.extension<RasterExt>() == nullptr) {
-        LUISA_INFO("Backend '{}' does not provide '{}'; "
-                   "skipping the ImGui raster offline test.",
-                   device.backend_name(), RasterExt::name);
-        return 0;
-    }
-    auto is_vk = device.backend_name() == luisa::string_view{"vk"};
 
     MeshFormat mf;
     const VertexAttribute attrs[]{
@@ -77,17 +40,17 @@ int main(int argc, char *argv[]) {
     };
     mf.emplace_vertex_stream(attrs);
 
-    RasterStageKernel vert = [](Var<GUIMeshVertex> v, Float2 fb_size, Float y_flip) noexcept {
+    RasterStageKernel vert = [](Var<Vertex> v, Float2 fb_size, Float y_flip) noexcept {
         Var<GUIVarying> o;
-        auto p = v->pixel();
+        auto p = v.position.xy();
         auto ndc_x = p.x / fb_size.x * 2.f - 1.f;
         auto ndc_y = y_flip * (1.f - p.y / fb_size.y * 2.f);
         o.position = make_float4(ndc_x, ndc_y, 0.f, 1.f);
-        o.uv = v->tex_uv();
-        o.color = v->rgba();
-        o.clip_min = v->clip_min();
-        o.clip_max = v->clip_max();
-        o.tex_id = v->tex_id();
+        o.uv = v.tangent.xy();
+        o.color = v.color;
+        o.clip_min = v.normal.xy();
+        o.clip_max = make_float2(v.normal.z, v.position.z);
+        o.tex_id = v.tangent.z;
         o.screen = p;
         return o;
     };
@@ -103,23 +66,21 @@ int main(int argc, char *argv[]) {
         return make_float4(c.xyz() * c.w, c.w);
     };
     RasterKernel<decltype(vert), decltype(pixel)> kernel{vert, pixel};
+    auto jit = device.query("dsl_raster_jit") == "true";
     auto shader = [&] {
-        if (is_vk) {
-            device.compile_to(kernel, mf, "imgui_raster_offline");
-            return device.load_raster_shader<float2, float, BindlessArray>("imgui_raster_offline");
-        } else {
-            return device.compile(kernel, mf);
-        }
+        if (jit) { return device.compile(kernel, mf); }
+        device.compile_to(kernel, mf, name);
+        return device.load_raster_shader<float2, float, BindlessArray>(name);
     }();
     expect(static_cast<bool>(shader)) << "raster shader compiled";
+    if (!shader) { return; }
 
-    // opaque red triangle covering pixels x[4,32] y[4,32]; scissor clip exposes
-    // only the top-left 16x16 region, so pixels beyond it are discarded.
+    // The triangle covers all three probe pixels before clipping to 16x16.
     auto vb = device.create_buffer<GUIMeshVertex>(3);
     auto mkv = [](float x, float y) {
         auto v = GUIMeshVertex{};
-        v.position = make_float4(x, y, 0.f, 0.f);
-        v.normal = make_float4(0.f, 0.f, 16.f, 16.f);// clip top-left 16x16
+        v.position = make_float4(x, y, 16.f, 0.f);
+        v.normal = make_float4(0.f, 0.f, 16.f, 0.f);// clip top-left 16x16
         v.tangent = make_float4(0.f, 0.f, 0.f, 0.f); // uv 0, tex_id 0
         v.color = make_float4(1.f, 0.f, 0.f, 1.f);   // opaque red
         return v;
@@ -133,42 +94,66 @@ int main(int argc, char *argv[]) {
     });
     VertexBufferView vv{vb};
     auto fb2 = make_float2(w, h);
-    RasterState state{};
-    state.cull_mode = CullMode::None;
-    std::array<float, w * h * 4u> pixels{};
-    auto ch = [&](uint x, uint y, uint c) { return static_cast<uint>(pixels[(y * w + x) * 4u + c] * 255.f); };
-    // The backend-correct flip puts the (top-left-origin) triangle at pixel
-    // (8,8); the opposite flip moves it to the bottom (DX: +1 top, VK: -1
-    // top — the two backends' rasterizer NDC y axes are inverted). The GUI
-    // raster path is gated to DX (Vulkan's is AOT-only), where the correct
-    // value is +1.
-    auto top_flip = is_vk ? -1.f : 1.f;
-    auto bot_flip = -top_flip;
-    struct Res { uint nz; uint inside; uint clipped_x; uint clipped_y; } r_top, r_bot;
-    auto probe = [&](float flip, Res &out) {
+    RasterState state{.cull_mode = CullMode::None,
+                      .blend_state = {true, BlendOp::Add, BlendWeight::One, BlendWeight::OneMinusPrimAlpha}};
+    std::array<float4, w * h> pixels{};
+    // Native DX12 and Vulkan both map clip-space +Y to the top row.
+    auto top_flip = jit ? 1.f : -1.f;
+    stream << vb.copy_from(luisa::span{verts});
+    auto probe = [&](float flip) {
         auto m = luisa::vector<RasterMesh>{};
-        m.emplace_back(luisa::span<VertexBufferView const>{&vv, 1u}, 3u, 1u, 0u);
-        stream << vb.copy_from(luisa::span{verts.data(), verts.size()})
-               << clear(fb).dispatch(w, h)
-               << shader(fb2, flip, textures).draw(std::move(m), mf,
-                                                   Viewport{0u, 0u, w, h}, state, nullptr, fb)
-               << synchronize();
-        stream << fb.copy_to(luisa::span{pixels.data(), pixels.size()}) << synchronize();
-        out.nz = 0u;
-        for (uint y = 0u; y < h; y++) for (uint x = 0u; x < w; x++) if (ch(x, y, 0u) > 20u) out.nz++;
-        out.inside = ch(8u, 8u, 0u);
-        out.clipped_x = ch(40u, 8u, 0u);
-        out.clipped_y = ch(8u, 40u, 0u);
+        m.emplace_back(std::array{vv}, 3u, 1u, 0u);
+        stream << clear(fb).dispatch(w, h)
+               << shader(fb2, flip, textures).draw(std::move(m), mf, Viewport{0u, 0u, w, h}, state, nullptr, fb)
+               << fb.copy_to(luisa::span{pixels}) << synchronize();
+        auto at = [&](uint x, uint y) { return pixels[y * w + x]; };
+        constexpr auto red = make_float4(1.f, 0.f, 0.f, 1.f);
+        constexpr auto black = make_float4(0.f, 0.f, 0.f, 1.f);
+        expect(all(at(8u, 8u) == (flip == top_flip ? red : black))) << "top-left pixel" << flip;
+        expect(all(at(8u, h - 1u - 8u) == (flip == top_flip ? black : red))) << "mirrored pixel" << flip;
+        expect(all(at(40u, 8u) == black)) << "clip +x" << flip;
+        expect(all(at(8u, 40u) == black)) << "clip +y" << flip;
+        auto count = std::count_if(pixels.begin(), pixels.end(), [](float4 c) { return c.x > .5f; });
+        expect(count > 0 && count < 400) << "clipped area" << flip << count;
+        LUISA_INFO("ImGui raster flip={} red at (8,8)={} (40,8)={} (8,40)={} covered={}",
+                   flip, at(8u, 8u).x, at(40u, 8u).x, at(8u, 40u).x, count);
     };
-    probe(top_flip, r_top);
-    probe(bot_flip, r_bot);
-    // top-left pixel is red only with the correct flip
-    expect(r_top.inside > 200u) << "correct flip should render at (8,8)";
-    expect(r_bot.inside < 30u) << "wrong flip must not render at (8,8)";
-    // scissor (16x16 clip) discards pixels outside it regardless of orientation
-    expect(r_top.clipped_x == 0u) << "scissor must clip +x";
-    expect(r_top.clipped_y == 0u) << "scissor must clip +y";
-    expect(r_top.nz > 0u && r_top.nz < 400u) << "clipped area smaller than full triangle";
-    LUISA_INFO("raster offline PASSED: top_inside={} bot_inside={} nz={}", r_top.inside, r_bot.inside, r_top.nz);
-    return 0;
+    probe(top_flip);
+    probe(-top_flip);
+}
+
+int main(int argc, char *argv[]) {
+    auto dc = luisa::test::create_device_from_ut(argc, argv, nullptr, validation_enabled());
+    if (!dc) { return 0; }
+    auto backend = luisa::string_view{argv[1]};
+    if (!dc->device.extension<RasterExt>()) {
+        LUISA_ASSERT(backend != "dx" && backend != "vk", "Native raster tests require RasterExt.");
+        LUISA_INFO("Skipping ImGui raster test on '{}' without RasterExt.", backend);
+        return 0;
+    }
+    auto &device = dc->device;
+    auto jit = device.query("dsl_raster_jit");
+#ifndef LUISA_ENABLE_XIR
+    if (backend == "dx") {
+        expect(jit == "false");
+        expect(device.query("raster_custom_vertex_input") == "false");
+        return 0;
+    }
+#endif
+    if (backend == "vk" && jit == "false") {
+        expect(device.query("raster_custom_vertex_input") == "false");
+        if (device.query("dsl_raster_aot") != "true") {
+            LUISA_INFO("Skipping ImGui raster test on Vulkan without DSL raster support.");
+            return 0;
+        }
+    } else if (backend == "dx" || backend == "vk") {
+        expect(jit == "true");
+        expect(device.query("raster_custom_vertex_input") == "true");
+    }
+    "imgui_raster_app_data"_test = [&] { test_imgui_raster<AppData>(device, "imgui_raster_app_data"); };
+#ifdef LUISA_ENABLE_XIR
+    if (device.query("raster_custom_vertex_input") == "true") {
+        "imgui_raster_offline"_test = [&] { test_imgui_raster<GUIMeshVertex>(device, "imgui_raster_offline"); };
+    }
+#endif
 }

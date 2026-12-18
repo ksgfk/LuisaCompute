@@ -172,16 +172,14 @@ LUISA_STRUCT(luisa::compute::detail::GUIVertex, px, py, pz, clip_idx, uv, packed
 };
 
 namespace luisa::compute::detail {
-/// Vertex layout for the rasterization mesh. The member order matches the
-/// leading AppData attribute slots (position/normal/tangent/color) consumed by
-/// the raster vertex stage, and every slot is a 16-byte float4 so the
-/// corresponding `MeshFormat` declares four RGBA32F attributes with no packing
-/// ambiguity. A `GUIVertex` is repacked into this layout once per frame.
+/// Packed once per frame. The four reflected semantics match the RGBA32F
+/// attributes in the GUI mesh format.
 struct alignas(16u) GUIMeshVertex {
-    float4 position;// px, py (screen pixels, top-left origin), unused, unused
+    float4 position;// px, py, clip_max.y (AppData normal has only xyz), unused
     float4 normal;  // clip_min.x, clip_min.y, clip_max.x, clip_max.y
     float4 tangent; // uv.x, uv.y, tex_id (as float), unused
     float4 color;   // per-vertex linear RGBA (not premultiplied)
+    LUISA_RASTER_VERTEX_INPUT(Position, Normal, Tangent, Color)
 };
 static_assert(sizeof(GUIMeshVertex) == 64u);
 
@@ -203,26 +201,7 @@ struct GUIVarying {
 };
 }// namespace luisa::compute::detail
 
-LUISA_STRUCT(luisa::compute::detail::GUIMeshVertex, position, normal, tangent, color) {
-    [[nodiscard]] auto pixel() const noexcept {
-        return position.xy();
-    }
-    [[nodiscard]] auto clip_min() const noexcept {
-        return normal.xy();
-    }
-    [[nodiscard]] auto clip_max() const noexcept {
-        return make_float2(normal.z, normal.w);
-    }
-    [[nodiscard]] auto tex_uv() const noexcept {
-        return tangent.xy();
-    }
-    [[nodiscard]] auto tex_id() const noexcept {
-        return tangent.z;
-    }
-    [[nodiscard]] auto rgba() const noexcept {
-        return color;
-    }
-};
+LUISA_STRUCT(luisa::compute::detail::GUIMeshVertex, position, normal, tangent, color) {};
 
 LUISA_STRUCT(luisa::compute::detail::GUIVarying, position, uv, color, clip_min, clip_max, tex_id, screen) {};
 
@@ -319,7 +298,7 @@ private:
     // front-to-back submission order using a compacted list of active tiles,
     // precomputed canonical watertight edge equations, and a single coalesced
     // ByteBuffer upload per frame. Used on backends without a JIT-capable
-    // RasterExt (e.g. HIP, CUDA, Vulkan, fallback) so ImGui works without
+    // RasterExt (e.g. HIP, CUDA, fallback) so ImGui works without
     // requiring ray-tracing support or per-frame BVH rebuilds.
     Shader2D<Image<float> /* framebuffer */,
              uint /* active_tile_count */,
@@ -345,17 +324,15 @@ private:
     // without reading the render target inside the pixel stage. The vertex
     // stage emits clip-space positions with w == 1 (affine varyings); the
     // scissor rectangle is applied through an interpolated pixel-coordinate
-    // varying because the DSL has no fragment-coordinate builtin and the
-    // SV_Position convention differs per backend.
+    // varying shared with the ImGui clip rectangle.
     RasterShader<float2 /* framebuffer size */,
                  float /* Y flip (+1 or -1) */,
                  BindlessArray /* textures */>
         _raster_shader;
     MeshFormat _mesh_format;
     RenderMode _render_mode{RenderMode::COMPUTE_RASTER};
-    // +1 or -1: maps ImGui's top-left screen origin to the rasterizer's NDC
-    // convention (which framebuffer row a top-left pixel lands on). DX needs
-    // +1; Vulkan needs -1 (overridable with LUISA_GUI_RASTER_FLIP).
+    // Native DX12 and Vulkan both map clip-space +Y to the top of the
+    // framebuffer. LUISA_GUI_RASTER_FLIP can override this for diagnostics.
     float _raster_y_flip{1.0f};
     // a single de-indexed vertex buffer reused every frame (grown to a
     // power-of-two capacity); no index buffer is required.
@@ -528,18 +505,10 @@ private:
     }
 
 private:
-    /// Whether this backend can host the JIT raster pipeline that `_raster_shader`
-    /// needs. Two conditions must hold: the device must expose the raster
-    /// extension at all (CUDA, HIP and the fallback backend expose none), and the
-    /// extension must be JIT-capable (Vulkan exposes one, but its
-    /// `create_raster_shader` is AOT-only -- VkRasterExt asserts `compile_only`).
-    /// Backends failing this test use the tiled compute rasterizer and never
-    /// touch a raster resource.
+    // RasterExt alone may only provide depth buffers or AOT shaders.
     [[nodiscard]] static bool _rasterization_possible(Device &device) noexcept {
-        if (device.extension<RasterExt>() == nullptr) { return false; }
-        auto backend = device.backend_name();
-        return backend != luisa::string_view{"vk"} &&
-               backend != luisa::string_view{"cpu"};
+        return device.extension<RasterExt>() != nullptr &&
+               device.query("dsl_raster_jit") == "true";
     }
 
     void _rebuild_swapchain_if_changed(GLFWwindow *window, Swapchain &sc, Image<float> &fb) noexcept {
@@ -757,7 +726,7 @@ public:
         // backends that lack one; if the pipeline cannot be created after all,
         // fall back to the tiled compute rasterizer.
         if (_render_mode == RenderMode::HARDWARE_RASTER) {
-            // One RGBA32F attribute per AppData slot the vertex stage reads.
+            // One RGBA32F attribute per reflected GUIMeshVertex field.
             VertexAttribute raster_attributes[]{
                 {VertexAttributeType::Position, PixelFormat::RGBA32F},
                 {VertexAttributeType::Normal, PixelFormat::RGBA32F},
@@ -765,45 +734,49 @@ public:
                 {VertexAttributeType::Color, PixelFormat::RGBA32F},
             };
             _mesh_format.emplace_vertex_stream(raster_attributes);
-            RasterStageKernel raster_vert = [](Var<detail::GUIMeshVertex> v,
-                                               Float2 fb_size,
-                                               Float y_flip) noexcept {
-                Var<detail::GUIVarying> o;
-                // Map the packed top-left pixel position to clip space with
-                // w == 1 so the rasterizer maps it back to the same pixel and
-                // every varying interpolates linearly. y_flip selects the NDC
-                // y convention.
-                auto p = v->pixel();
-                auto ndc_x = p.x / fb_size.x * 2.f - 1.f;
-                auto ndc_y = y_flip * (1.f - p.y / fb_size.y * 2.f);
-                o.position = make_float4(ndc_x, ndc_y, 0.f, 1.f);
-                o.uv = v->tex_uv();
-                o.color = v->rgba();
-                o.clip_min = v->clip_min();
-                o.clip_max = v->clip_max();
-                o.tex_id = v->tex_id();
-                o.screen = p;
-                return o;
-            };
-            RasterStageKernel raster_pixel = [](Var<detail::GUIVarying> i,
-                                                BindlessVar texture_array) noexcept {
-                // The interpolated `screen` (top-left pixel center) is clipped
-                // against the command's scissor rectangle. SV_Position is not
-                // used because its pixel-center convention differs per backend.
-                $if (any(i.screen < i.clip_min - .5f) | any(i.screen > i.clip_max - .5f)) {
-                    raster_discard();
+            auto compile_raster = [&]<typename Vertex>() noexcept {
+                RasterStageKernel raster_vert = [](Var<Vertex> v,
+                                                   Float2 fb_size,
+                                                   Float y_flip) noexcept {
+                    Var<detail::GUIVarying> o;
+                    // Map the packed top-left pixel position to clip space with
+                    // w == 1 so the rasterizer maps it back to the same pixel and
+                    // every varying interpolates linearly. y_flip selects the NDC
+                    // y convention.
+                    auto p = v.position.xy();
+                    auto ndc_x = p.x / fb_size.x * 2.f - 1.f;
+                    auto ndc_y = y_flip * (1.f - p.y / fb_size.y * 2.f);
+                    o.position = make_float4(ndc_x, ndc_y, 0.f, 1.f);
+                    o.uv = v.tangent.xy();
+                    o.color = v.color;
+                    o.clip_min = v.normal.xy();
+                    o.clip_max = make_float2(v.normal.z, v.position.z);
+                    o.tex_id = v.tangent.z;
+                    o.screen = p;
+                    return o;
                 };
-                auto c = i.color;
-                auto tex_id = i.tex_id.cast<uint>();
-                $if (tex_id != 0u) {
-                    c *= texture_array->tex2d(tex_id).sample(i.uv);
+                RasterStageKernel raster_pixel = [](Var<detail::GUIVarying> i,
+                                                    BindlessVar texture_array) noexcept {
+                    // The interpolated `screen` (top-left pixel center) is clipped
+                    // against the command's scissor rectangle in ImGui coordinates.
+                    $if (any(i.screen < i.clip_min - .5f) | any(i.screen > i.clip_max - .5f)) {
+                        raster_discard();
+                    };
+                    auto c = i.color;
+                    auto tex_id = i.tex_id.cast<uint>();
+                    $if (tex_id != 0u) {
+                        c *= texture_array->tex2d(tex_id).sample(i.uv);
+                    };
+                    // Premultiplied output; the blend state composites it over the
+                    // framebuffer.
+                    return make_float4(c.xyz() * c.w, c.w);
                 };
-                // Premultiplied output; the blend state composites it over the
-                // framebuffer.
-                return make_float4(c.xyz() * c.w, c.w);
+                RasterKernel<decltype(raster_vert), decltype(raster_pixel)> raster_kernel{raster_vert, raster_pixel};
+                return _device.compile(raster_kernel, _mesh_format);
             };
-            RasterKernel<decltype(raster_vert), decltype(raster_pixel)> raster_kernel{raster_vert, raster_pixel};
-            _raster_shader = _device.compile(raster_kernel, _mesh_format);
+            _raster_shader = _device.query("raster_custom_vertex_input") == "true" ?
+                                 compile_raster.template operator()<detail::GUIMeshVertex>() :
+                                 compile_raster.template operator()<AppData>();
             if (!_raster_shader) [[unlikely]] {
                 LUISA_WARNING_WITH_LOCATION(
                     "Failed to create the GUI hardware raster pipeline on backend '{}'; "
@@ -1414,9 +1387,7 @@ private:
                 .img_op = BlendWeight::OneMinusPrimAlpha},
             .depth_state = DepthState{},
             .stencil_state = StencilState{},
-            .topology = TopologyType::Triangle,
-            .front_counter_clockwise = false,
-            .depth_clip = false};
+            .topology = TopologyType::Triangle};
     }
 
     /// Repack the ImGui draw data into the raster mesh layout: a de-indexed
@@ -1468,7 +1439,7 @@ private:
                     auto b = static_cast<float>((col >> 16u) & 0xffu) / 255.f;
                     auto a = static_cast<float>((col >> 24u) & 0xffu) / 255.f;
                     auto mf = detail::GUIMeshVertex{};
-                    mf.position = make_float4(p.x, p.y, 0.f, 0.f);
+                    mf.position = make_float4(p.x, p.y, clip_max.y, 0.f);
                     mf.normal = make_float4(clip_min.x, clip_min.y, clip_max.x, clip_max.y);
                     mf.tangent = make_float4(v.uv.x, v.uv.y, static_cast<float>(tex_id), 0.f);
                     mf.color = make_float4(r, g, b, a);
@@ -2227,8 +2198,8 @@ private:
     }
 
     /// Legacy ray-tracing renderer: rebuilds the acceleration structure and the
-    /// mesh every frame and depth-peels with per-pixel rays. Kept as the
-    /// fallback for backends without a working JIT raster pipeline.
+    /// mesh every frame and depth-peels with per-pixel rays. Selected when
+    /// the caller disables rasterization.
     void _draw_raytraced(Image<float> &fb, ImDrawData *draw_data) noexcept {
         auto clip_offset = make_float2(draw_data->DisplayPos.x, draw_data->DisplayPos.y);
         auto clip_scale = make_float2(draw_data->FramebufferScale.x, draw_data->FramebufferScale.y);

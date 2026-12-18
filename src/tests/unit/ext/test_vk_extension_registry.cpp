@@ -81,6 +81,7 @@ public:
     LC_TEST_DISABLE(enable_pipeline_library_group_handles)
     LC_TEST_DISABLE(enable_external_memory_metal)
     LC_TEST_DISABLE(enable_depth_clamp_zero_one)
+    LC_TEST_DISABLE(enable_conservative_rasterization)
     LC_TEST_DISABLE(enable_maintenance8)
     LC_TEST_DISABLE(enable_maintenance9)
     LC_TEST_DISABLE(enable_maintenance10)
@@ -273,6 +274,23 @@ int main(int argc, char *argv[]) {
         }
         expect(registry.status_string().empty())
             << "an empty negotiation must not produce log lines";
+    };
+
+    "vk_conservative_rasterization_is_name_only"_test = [] {
+        constexpr auto id = OptionalExtension::CONSERVATIVE_RASTERIZATION;
+        auto supported = names({VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME});
+        auto check = [&](const VulkanDeviceConfigExt &config, bool imported, bool enabled) {
+            OptionalExtensionRegistry registry;
+            select_names(registry, supported, config, imported);
+            expect(registry.feature_query_chain() == nullptr);
+            registry.resolve();
+            expect(registry.enabled(id) == enabled);
+            expect(registry.enabled_extension_names().size() == (enabled ? 1u : 0u));
+            expect(registry.device_feature_chain(nullptr) == nullptr);
+        };
+        check(AllEnabledConfig{}, false, true);
+        check(AllDisabledConfig{}, false, false);
+        check(AllEnabledConfig{}, true, false);
     };
 
     "vk_optional_extension_config_switch_disables_supported_extension"_test = [] {

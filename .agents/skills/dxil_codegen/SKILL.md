@@ -264,7 +264,7 @@ definitions/blocks for the native DXIL subset.
      `space 1..3` in buffer / 2D / 3D order (`BINDLESS_*_WRITE` is rejected).
   5. Per-argument resources in AST order: buffers (`SRV`/`UAV`, raw for `void`
      or 1-byte pre-SM-6.9, stride-1 structured on 6.9+; volatile ops set
-     `globally_coherent`), textures (cannot be both sampled and written; compute
+     `globally_coherent`), textures (READ_WRITE binds SRV followed by UAV, with texel loads via UAV and sampling via SRV. Compute
      `SAMPLE` lowers to `SampleLevel` lod=0), bindless slot table (`StructuredBuffer<uint>`),
      accel (read-only = `AccelTLAS` + `AccelInstanceSRV` 64B `_MeshInst`; writable =
      `AccelInstanceUAV` only; ray queries use shifted `origin + dir * t_min`),
@@ -298,6 +298,34 @@ definitions/blocks for the native DXIL subset.
 
 ---
 
+## Native XIR raster
+
+`DXApi/XIRRasterExt.cpp` builds a shared `raster::Plan` and calls
+`lc::dxil::compile_dxil_raster` in `raster_layout.cpp`. Normalize and validate
+each entry with its own stage identity, then freeze the combined root layout
+before building and validating both DXIL containers. A named shader goes to
+BinaryIO bytecode even with caching disabled. A stats request recompiles and
+writes separate vertex and fragment reports in one JSON object.
+
+The native raster archive starts with the `LCXRDX01` magic in
+`RasterHeaderDXIL` (after the checksum). `NativeShaderArtifact.cpp` checks
+the revision, DXIL ABI, types, interface including color classes, root
+signature, ordered properties and saved arguments, printers and both DXBC
+containers. Bump `kRasterCodegenRevision` for raster ABI changes and
+`kDxilCodegenAbiVersion` for shared codegen or compute ABI changes.
+READ_WRITE direct textures retain both properties. In `SavedArgument::sampled_texture`,
+bits 0–1 select no sampling (0), full mip range (1), or base mip only (2).
+Bit 2 requires typed UAV load support for the bound format. Use
+`texture_access` in `common/dxil/descriptor_abi.h` to validate or interpret it.
+
+Mixed buffer slots store a 28-bit SRV index and 2-bit tail padding at bit 30.
+DXIL and compatibility HLSL share `DxBindlessPage`. Each typed page covers
+256 slots. Texture pages have one base word. Buffer pages have a base word
+and 16 words with 16 two-bit padding fields each. A single short page stores
+only the padding words it needs. Add the low eight slot bits to the page base.
+Untouched pages share null descriptors. Bind initialized metadata even before
+the first update and retain each descriptor version through its allocator fence.
+
 ## Testing and change checklist
 
 Host-only unit tests in `src/tests/unit/ext/` use `dxil_test_utils.h` and
@@ -312,6 +340,8 @@ require no D3D12 device or external `dxil.dll`:
 - `test_dxil_xir_codegen_resources` — buffers, textures, bindless, atomics, wave ops, indirect dispatch
 - `test_dxil_xir_codegen_advanced` — inline ray query, accel, autodiff, printers, OOB/assert, builtins
 - `test_dxil_shader_artifact` — v8 `XIR_DXIL` serialization, corruption rejection, `NativeShaderArtifact`
+- `test_dxil_xir_raster` — stage lowering, signatures, helper lanes, depth, resource and artifact contracts
+- `test_raster_abi_plan` — mesh semantics, stage interfaces, attachments and draw merging
 
 Before handing off a DXIL change:
 

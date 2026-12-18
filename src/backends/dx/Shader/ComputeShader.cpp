@@ -80,6 +80,7 @@ namespace {
         args.reserve(result.argument_usages.size());
         for (auto &&usage_and_var : result.argument_usages) {
             args.emplace_back(usage_and_var.second, usage_and_var.first);
+            args.back().sampled_texture = result.sampled_textures[args.size() - 1u];
         }
     } else if (kernel.builder() != nullptr) {
         args = ShaderSerializer::SerializeKernel(kernel);

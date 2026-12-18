@@ -25,6 +25,9 @@ RenderTexture::RenderTexture(
     D3D12_CLEAR_VALUE optimizedClear{};
     D3D12_CLEAR_VALUE *clearPtr = nullptr;
     if (allowRaster) {
+#ifdef LUISA_ENABLE_XIR
+        if (allocator) { _pending_raster_mips.store(UINT16_MAX, std::memory_order_relaxed); }
+#endif
         optimizedClear.Format = static_cast<DXGI_FORMAT>(format);
         optimizedClear.Color[0] = 0.f;
         optimizedClear.Color[1] = 0.f;

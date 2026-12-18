@@ -101,6 +101,7 @@ public:
         bool level_inited{false};
         bool level_require_update{false};
         bool first_time{true};// used for backup
+        uint8_t plane_count{1u};
         D3D12_BARRIER_SYNC before_sync;
         D3D12_BARRIER_SYNC after_sync;
         D3D12_BARRIER_ACCESS before_access;
@@ -183,6 +184,7 @@ public:
         D3D12_BARRIER_LAYOUT layout);
 
     virtual void UpdateState(BarrierCallback *cmdBuffer) = 0;
+    void restore_for_split(BarrierCallback *cmdBuffer);
     virtual void RestoreState(BarrierCallback *cmdBuffer) = 0;
 };
 }// namespace lc::dx

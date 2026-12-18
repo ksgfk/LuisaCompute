@@ -407,12 +407,16 @@ void Stream::custom(DeviceInterface *dev, Command *cmd) {
                 }
                 luisa::visit(
                     [&]<typename T>(T &index) {
-                        if constexpr (std::is_same_v<T, BufferView<uint>>) {
+                        if constexpr (luisa::compute::is_buffer_view_v<T>) {
                             mark_handle(index._handle, Usage::READ,
                                         Range{index.offset_bytes(), index.size_bytes()});
                         }
                     },
                     mesh._index_buffer);
+                if (mesh.indirect()) {
+                    auto counts = mesh.indirect_counts();
+                    mark_handle(counts.handle, Usage::READ, Range{counts.offset, counts.size});
+                }
             }
             mark_handle(c->handle(), Usage::READ, Range{});
         } break;

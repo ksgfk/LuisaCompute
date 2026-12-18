@@ -1,4 +1,5 @@
 #include <DXRuntime/Device.h>
+#include "../../common/env_flag.h"
 #include <Resource/DescriptorHeap.h>
 #include <Resource/DefaultBuffer.h>
 #include <DXRuntime/GlobalSamplers.h>
@@ -346,18 +347,25 @@ Device::Device(Context &&ctx, DeviceConfig const *settings)
             adapter_id = gen_adapter_guid(desc);
         } else {
             uint32_t dxgi_factory_flags = 0;
-#ifndef NDEBUG
-            // Enable the debug layer (requires the Graphics Tools "optional feature").
-            // NOTE: Enabling the debug layer after device creation will invalidate the active device.
-            {
+#ifdef NDEBUG
+            auto debug_layer = luisa::compute::detail::env_flag("LUISA_DX_DEBUG_LAYER");
+#else
+            constexpr auto debug_layer = true;
+#endif
+            // Enable the layer before device creation. Release builds can opt
+            // in for driver validation without changing the shader profile.
+            if (debug_layer) {
                 ComPtr<ID3D12Debug> debugController;
                 if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)))) {
                     debugController->EnableDebugLayer();
 
-                    // Enable additional debug layers.
                     dxgi_factory_flags |= DXGI_CREATE_FACTORY_DEBUG;
+                    LUISA_INFO("D3D12 debug layer enabled.");
+                } else {
+                    LUISA_WARNING("D3D12 debug layer unavailable.");
                 }
             }
+#ifndef NDEBUG
             ComPtr<ID3D12DeviceRemovedExtendedDataSettings> pDredSettings;
             if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&pDredSettings)))) {
                 // Turn on AutoBreadcrumbs and Page Fault reporting

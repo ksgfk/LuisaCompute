@@ -21,12 +21,8 @@
 //   multisampled render to swapchain), whose fast path the backend cannot reach
 // - every status-name mapping
 //
-// No Vulkan object is created and no device is required: the helpers are pure,
-// the backend only ever walks the branch they select, and these cases are the
-// only evidence available for the four extensions the test GPU does not expose
-// (VK_EXT_fragment_density_map_offset, VK_EXT_primitive_restart_index,
-// VK_EXT_multisampled_render_to_swapchain and, as far as a draw is concerned,
-// VK_EXT_custom_resolve).
+// These pure host checks cover unsupported devices and disabled gates.
+// The native XIR state tests exercise available GPU paths separately.
 #include "ut/ut.hpp"
 
 #include "raster_extension_plan.h"
@@ -68,8 +64,7 @@ int main(int argc, char *argv[]) {
     // VK_EXT_primitive_restart_index
     // -----------------------------------------------------------------------
     "primitive_restart_index_no_restart"_test = [] {
-        // The only state the public raster API can produce: list topologies, no
-        // restart index. Neither the extension nor a recording point changes it.
+        // List draws leave restart off regardless of device capabilities.
         for (auto extension_enabled : {false, true}) {
             for (auto recordable : {false, true}) {
                 auto plan = plan_primitive_restart_index(
@@ -141,8 +136,7 @@ int main(int argc, char *argv[]) {
         expect(plan.honours_requested_index);
         expect(!plan.record_command);
         expect(plan.restart_index == primitive_restart_index_uint32);
-        // The 16-bit default only differs from the 32-bit one, and every
-        // RasterMesh index buffer is a BufferView<uint>.
+        // The default restart value follows the bound index width.
         expect(primitive_restart_index_uint16 == 0xFFFFu);
         expect(primitive_restart_index_uint32 == 0xFFFFFFFFu);
         auto u16_plan = plan_primitive_restart_index(
@@ -294,8 +288,7 @@ int main(int argc, char *argv[]) {
     // VK_EXT_custom_resolve
     // -----------------------------------------------------------------------
     "custom_resolve_no_resolve_attachment"_test = [] {
-        // The public raster command carries render targets and a depth buffer
-        // only, so there is never a resolve attachment to write.
+        // No resolve target is bound for this planning case.
         for (auto extension_enabled : {false, true}) {
             for (auto dynamic_rendering : {false, true}) {
                 auto plan = plan_custom_resolve(
@@ -619,9 +612,7 @@ int main(int argc, char *argv[]) {
     };
 
     "multisampled_render_to_swapchain_single_sampled"_test = [] {
-        // The raster path creates every attachment with
-        // VK_SAMPLE_COUNT_1_BIT, i.e. there is no multisampled subpass to
-        // downgrade.
+        // The default one-sample scene has no multisampled subpass.
         auto plan = plan_multisampled_render_to_swapchain(
             /*extension_enabled=*/true,
             /*single_sampled_extension_enabled=*/true,

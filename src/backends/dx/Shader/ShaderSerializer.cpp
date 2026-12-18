@@ -75,7 +75,7 @@ std::pair<vstd::string, Type const *> DeserPrinterSize(BinaryStream *streamer) {
 #endif// LUISA_ENABLE_XIR
 #ifndef LUISA_ENABLE_XIR
 static constexpr size_t kRootSigReserveSize = 16384;
-static constexpr uint64 kHeaderVersion = 7ull;// version 7: keep uniform t0/space0 direct and skip uniform+bindless prefix in spill layout
+static constexpr uint64 kHeaderVersion = 8ull;// version 8: paged typed bindless descriptors and byte padding
 #endif
 
 #ifdef LUISA_ENABLE_XIR
@@ -117,7 +117,7 @@ uint64_t native_device_supported_target_features(Device const &device) noexcept 
     if (feature_check.int64_atomics_supported()) {
         mask |= static_cast<uint64_t>(DxilTargetFeatureMask::Int64Atomics);
     }
-    if (feature_check.raytracing_supported()) {
+    if (!device.use_fallback_rtx && feature_check.raytracing_supported()) {
         mask |= static_cast<uint64_t>(DxilTargetFeatureMask::InlineRayQuery);
     }
     // M4d-1: the exact device-side answer for the remaining artifact requirements,
@@ -205,6 +205,11 @@ ComputeShader *ShaderSerializer::DeSerializeNative(
         if (profiler) [[unlikely]] {
             profiler->after_load_shader_bytecode(name, false);
         }
+        return nullptr;
+    }
+    if (device->use_fallback_rtx && std::any_of(parsed.kernel_args.begin(), parsed.kernel_args.end(),
+                                                [](auto &&arg) { return arg.tag == Type::Tag::ACCEL; })) {
+        if (profiler) { profiler->after_load_shader_bytecode(name, false); }
         return nullptr;
     }
     auto root_sig = DeSerializeRootSig(device->device, parsed.root_sig_bytes);

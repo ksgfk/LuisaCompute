@@ -5,6 +5,7 @@
 #include <DXRuntime/CommandBuffer.h>
 #include <luisa/vstl/stack_allocator.h>
 #include <Resource/DescriptorHeap.h>
+#include <Resource/ExternalTexture.h>
 #include <Resource/UploadBuffer.h>
 #include <Resource/DefaultBuffer.h>
 #include <Resource/ReadbackBuffer.h>
@@ -98,6 +99,13 @@ private:
 public:
     [[nodiscard]] CachedSpilledTable *acquire_spilled_table(
         uint64_t shader_uid, uint32_t total_slots) noexcept;
+    // Queue-owned allocators return to the pool only after their fence.
+    struct MultisampleImage {
+        Microsoft::WRL::ComPtr<ID3D12Resource> image;
+        luisa::unique_ptr<ExternalTexture> view;
+        bool busy{};
+    };
+    vstd::vector<MultisampleImage> multisample_images;
     vstd::StackAllocator rtv_allocator;
     vstd::StackAllocator dsv_allocator;
 

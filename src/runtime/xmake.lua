@@ -23,18 +23,23 @@ on_load(function(target)
     end
     if has_config("lc_enable_xir") then
         target:add("defines", "LUISA_ENABLE_XIR", {public = true})
-          if has_config("lc_yyjson_use_xrepo") then
-              target:add("packages", "yyjson")
-          else
-              target:add("deps", "lc-yyjson")
-              target:add("includedirs", rela("../ext/yyjson/src"), {public = true})
-          end
+    end
+    -- Vulkan also links the Tile/XIR bridge on the legacy DXC path. Build its
+    -- runtime symbols without selecting the XIR shader compiler for consumers.
+    local needs_xir = has_config("lc_enable_xir") or has_config("lc_vk_backend")
+    if needs_xir then
+        if has_config("lc_yyjson_use_xrepo") then
+            target:add("packages", "yyjson")
+        else
+            target:add("deps", "lc-yyjson")
+            target:add("includedirs", rela("../ext/yyjson/src"), {public = true})
+        end
     end
     if target:is_plat("windows") then
         target:add("cxxflags", "/bigobj", {tools = "cl"})
     end
     target:add("files", rela("../ast/*.cpp"), rela("**.cpp"))
-    if has_config("lc_enable_xir") then
+    if needs_xir then
         local ir_path = rela("../xir")
         target:add("files", path.join(ir_path, "*.cpp"), path.join(ir_path, "instructions/*.cpp"),
             path.join(ir_path, "metadata/*.cpp"), path.join(ir_path, "translators/*.cpp"),

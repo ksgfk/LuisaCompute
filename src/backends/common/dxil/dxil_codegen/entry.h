@@ -81,6 +81,7 @@ struct DxilResult {
     // Parallel to the AST kernel arguments; the read/write barrier source for
     // runtime synchronization.
     vstd::vector<std::pair<luisa::compute::Variable, luisa::compute::Usage>> argument_usages;
+    vstd::vector<uint8_t> sampled_textures;
     // Deterministic print-registration order.
     vstd::vector<std::pair<vstd::string, luisa::compute::Type const *>> printers;
     // Canonical argument type identity; independent of any source text.

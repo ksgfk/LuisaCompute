@@ -1,3 +1,4 @@
+#include "raster.h"
 #include "emit.h"
 
 #include <algorithm>
@@ -342,6 +343,15 @@ void DxilCodegenContext::emit_buffer_byte_store(const DxilAddress &address,
         return;
     }
     auto zero = _builder.make_int_constant(32u, 0u);
+    auto merge = _builder.make_block(function, "byte_store_merge");
+    if (!merge || !zero) { add_error("codegen", "invalid byte store continuation"); return; }
+    if (_shader_model.kind == luisa::dxil::ShaderKind::Pixel && !(_raster && _raster->info.discard)) {
+        auto active = _builder.make_block(function, "byte_store_active");
+        auto helper = emit_is_pixel_helper_lane();
+        if (!active || !helper) { add_error("codegen", "failed to guard byte store"); return; }
+        _builder.create_cond_branch(helper, merge, active);
+        _builder.set_build_point(active);
+    }
     // A compare-exchange against zero reports the current word.
     auto peek = _builder.create_atomic_compare_exchange(address.handle, coord, zero, zero);
     if (!peek) {
@@ -351,8 +361,7 @@ void DxilCodegenContext::emit_buffer_byte_store(const DxilAddress &address,
     auto condition_block = _builder.build_point();
     auto header = _builder.make_block(function, "byte_store_header");
     auto body = _builder.make_block(function, "byte_store_body");
-    auto merge = _builder.make_block(function, "byte_store_merge");
-    if (!header || !body || !merge) {
+    if (!header || !body || !condition_block) {
         add_error("codegen", "failed to create the one-byte store loop blocks");
         return;
     }
@@ -414,7 +423,6 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_scalar(const DxilAddress &add
             return _builder.create_cmp(luisa::dxil::CmpPred::ICmpNE, masked,
                                        _builder.make_int_constant(32u, 0u));
         }
-        // Local/thread-group memory keeps a bool in a 4-byte slot.
         auto word = emit_load_word(address, byte_offset);
         if (!word) { return {}; }
         return _builder.create_cmp(luisa::dxil::CmpPred::ICmpNE, word,
@@ -460,13 +468,13 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_scalar(const DxilAddress &add
                                              _builder.make_int_constant(32u, 0xffu));
         return narrow_working_to_register(masked, scalar);
     }
-    if (address.is_buffer()) {
+    if (address.is_buffer() && !address.unaligned_bytes) {
         auto coords = buffer_coords(_builder, address, byte_offset);
         if (!coords.index) { return {}; }
-          auto alignment = proven_alignment(address.alignment, byte_offset, size);
-          auto loaded = _builder.create_raw_buffer_load(address.handle, coords.index,
-                                                        coords.element_offset, 0x1u,
-                                                        alignment, ssa);
+        auto alignment = proven_alignment(address.alignment, byte_offset, size);
+        auto loaded = _builder.create_raw_buffer_load(address.handle, coords.index,
+                                                      coords.element_offset, 0x1u,
+                                                      alignment, ssa);
         if (!loaded) {
             add_error("codegen", luisa::format(
                                      "failed to load a {}-bit value from a buffer",
@@ -476,11 +484,28 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_scalar(const DxilAddress &add
         return _builder.create_extract_value(
             loaded, luisa::span<const uint32_t>{std::array<uint32_t, 1u>{0u}.data(), 1u});
     }
-    // Local/thread-group memory is a word-granular image, so a 16/32-bit leaf is
-    // one word load and a 64-bit leaf is two of them; no sub-word or vector-typed
-    // memory access is ever emitted.
+    // For byte offsets only load the aligned words touched by this leaf.
+    // A half at the end of a view must not read a speculative extra word.
+    auto load_bits = [&](uint32_t offset) noexcept {
+        if (!address.unaligned_bytes) { return emit_load_word(address, offset); }
+        using Op = luisa::dxil::BinaryOp;
+        auto first = byte_cell(_builder, address, offset);
+        auto last = byte_cell(_builder, address, offset + std::min(size, 4u) - 1u);
+        auto load = [&](luisa::dxil::ValueId index) noexcept {
+            auto raw = _builder.create_raw_buffer_load(address.handle, index, {}, 1u, 4u, i32);
+            return raw ? _builder.create_extract_value(raw, std::array{0u}) : luisa::dxil::ValueId{};
+        };
+        auto lo = load(first.index);
+        auto hi = load(last.index);
+        if (!lo || !hi) { return luisa::dxil::ValueId{}; }
+        // For shift zero both indices coincide. Masking avoids a shift by 32.
+        auto inverse = _builder.create_bin_op(Op::Sub, _builder.make_int_constant(32u, 0u), first.shift);
+        inverse = _builder.create_bin_op(Op::And, inverse, _builder.make_int_constant(32u, 31u));
+        return _builder.create_bin_op(Op::Or, _builder.create_bin_op(Op::LShr, lo, first.shift),
+                                      _builder.create_bin_op(Op::Shl, hi, inverse));
+    };
     if (size == 2u) {
-        auto word = emit_load_word(address, byte_offset);
+        auto word = load_bits(byte_offset);
         if (!word) { return {}; }
         auto i16 = _builder.make_int_type(16u);
         auto bits = _builder.create_cast(luisa::dxil::CastOp::Trunc, word, i16);
@@ -492,15 +517,15 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_scalar(const DxilAddress &add
                    bits;
     }
     if (size == 4u) {
-        auto word = emit_load_word(address, byte_offset);
+        auto word = load_bits(byte_offset);
         if (!word) { return {}; }
         return dxil_has_float_register(scalar) ?
                    _builder.create_cast(luisa::dxil::CastOp::BitCast, word, ssa) :
                    word;
     }
     if (size == 8u) {
-        auto low = emit_load_word(address, byte_offset);
-        auto high = emit_load_word(address, byte_offset + 4u);
+        auto low = load_bits(byte_offset);
+        auto high = load_bits(byte_offset + 4u);
         if (!low || !high) { return {}; }
         auto i64 = _builder.make_int_type(64u);
         auto low64 = _builder.create_cast(luisa::dxil::CastOp::ZExt, low, i64);
@@ -644,7 +669,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_load_value(const DxilAddress &addr
         // `bool` in the physical resource image, four bytes in the word-granular
         // local/thread-group image.
         auto element_size = dxil_aggregate_stride(type, address.layout);
-        if (address.is_buffer()) {
+        if (address.is_buffer() && !address.unaligned_bytes) {
             // Chunked raw buffer load: up to 4 lanes of 16/32-bit data and up to 2
             // lanes of 64-bit data per operation.
             luisa::vector<luisa::dxil::ValueId> values;
@@ -1667,6 +1692,9 @@ luisa::dxil::ValueId DxilCodegenContext::emit_resource_query(
         return {};
     }
     auto *entry = _resources.find(it->second);
+    if (entry && entry->fixed_element_bound) {
+        return _builder.make_int_constant(dxil_scalar_bit_width(query->type()), *entry->fixed_element_bound);
+    }
     if (entry == nullptr || entry->trailer_byte_offset == ~size_t{0u}) {
         add_error_at(instruction,
                      luisa::format("kernel argument {} has no resource-size word in "
@@ -1679,14 +1707,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_resource_query(
         add_error_at(instruction, "the _Global argument buffer is not available");
         return {};
     }
-    auto zero = _builder.make_int_constant(32u, 0u);
-    DxilAddress global_address{
-        .kind = DxilAddress::Kind::StructuredBuffer,
-        .handle = _global_handle,
-        .base = zero,
-        .stride = static_cast<uint32_t>(_uniforms.total_size_bytes),
-        .alignment = 4u,
-        .layout = DxilLayoutKind::Physical};
+    auto global_address = argument_block_address();
     auto word = emit_load_word(global_address,
                                static_cast<uint32_t>(entry->trailer_byte_offset));
     if (!word) {

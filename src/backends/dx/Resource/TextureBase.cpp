@@ -97,6 +97,16 @@ D3D12_RENDER_TARGET_VIEW_DESC TextureBase::GetRenderTargetDescBase(uint mipOffse
 // vstd::span<std::atomic<D3D12_BARRIER_LAYOUT>> TextureBase::Layouts() const {
 // 	return {layouts.get(), size_t(mip)};
 // }
+#ifdef LUISA_ENABLE_XIR
+void TextureBase::validate_typed_load() const {
+    if (_typed_load_verified.load(std::memory_order_relaxed)) { return; }
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{static_cast<DXGI_FORMAT>(format)};
+    LUISA_ASSERT(SUCCEEDED(device->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+                     (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD),
+                 "DX shader requires typed UAV loads for unsupported format {}.", static_cast<uint32_t>(format));
+    _typed_load_verified.store(true, std::memory_order_relaxed);
+}
+#endif
 D3D12_UNORDERED_ACCESS_VIEW_DESC TextureBase::GetColorUavDescBase(uint targetMipLevel) const {
     D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc;
     uint maxLevel = mip - 1;
@@ -261,6 +271,7 @@ PixelFormat TextureBase::ToPixelFormat(GFXFormat format) {
         case GFXFormat_R8G8_UNorm: return PixelFormat::RG8UNorm;
         case GFXFormat_R8G8B8A8_SInt: return PixelFormat::RGBA8SInt;
         case GFXFormat_R8G8B8A8_UInt: return PixelFormat::RGBA8UInt;
+        case GFXFormat_R8G8B8A8_UNorm_SRGB: return PixelFormat::RGBA8SRGB;
         case GFXFormat_R8G8B8A8_UNorm: return PixelFormat::RGBA8UNorm;
         case GFXFormat_R16_SInt: return PixelFormat::R16SInt;
         case GFXFormat_R16_UInt: return PixelFormat::R16UInt;
@@ -284,6 +295,7 @@ PixelFormat TextureBase::ToPixelFormat(GFXFormat format) {
         case GFXFormat_R32G32_Float: return PixelFormat::RG32F;
         case GFXFormat_R32G32B32A32_Float: return PixelFormat::RGBA32F;
         case GFXFormat_BC6H_UF16: return PixelFormat::BC6HUF16;
+        case GFXFormat_BC7_UNorm_SRGB: return PixelFormat::BC7SRGB;
         case GFXFormat_BC7_UNorm: return PixelFormat::BC7UNorm;
         case GFXFormat_BC5_UNorm: return PixelFormat::BC5UNorm;
         case GFXFormat_BC4_UNorm: return PixelFormat::BC4UNorm;

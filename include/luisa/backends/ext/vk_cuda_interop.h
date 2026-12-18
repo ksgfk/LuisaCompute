@@ -589,9 +589,8 @@ private:
         if (_heap_usages.empty()) {
             // Overflow: migrate the inline staging, then keep growing on the heap.
             _heap_usages.reserve(_usage_count + 8u);
-            for (auto i = 0u; i < _usage_count; ++i) {
-                _heap_usages.emplace_back(_usages()[i]);
-            }
+            _heap_usages.resize(_usage_count);
+            std::memcpy(_heap_usages.data(), _inline_usages, _usage_count * sizeof(Usage));
         }
         _heap_usages.emplace_back(usage);
         ++_usage_count;

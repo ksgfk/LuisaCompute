@@ -915,7 +915,7 @@ int main(int argc, char *argv[]) {
 
     "dxil_dialect_classifies_every_resource_query_op"_test = [] {
         expect_contiguous_enum_coverage(xir::ResourceQueryOp::BUFFER_SIZE,
-                                        xir::ResourceQueryOp::ACCEL_SIZE,
+                                        xir::ResourceQueryOp::LOCAL_DEVICE_ADDRESS,
                                         &classify_resource_query_op, "ResourceQueryOp");
     };
 

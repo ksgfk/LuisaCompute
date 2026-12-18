@@ -1,4 +1,5 @@
 #include "raster_pipeline.h"
+#include "../common/shader_abi/raster_draw.h"
 
 #include <array>
 #include <cstring>
@@ -6,25 +7,49 @@
 #include "device.h"
 #include "log.h"
 #include "texture.h"
+#include "resource_barrier.h"
 
 namespace lc::vk {
 using namespace luisa;
 using namespace luisa::compute;
 
-// The two helpers below were moved verbatim out of `RasterShader`
-// (`RasterShader::create_render_pass` / `RasterShader::_make_pipeline_key`) so
-// that the native raster shader (`NativeRasterShader`) can build its graphics
-// pipelines with exactly the same render-pass and pipeline-key choices as the
-// DSL raster path. `RasterShader` keeps its static member as a thin forwarder.
+uint16_t raster_general_layout_mask(
+    ResourceBarrier &barrier, luisa::span<const Argument::Texture> colors, Argument::Texture depth) {
+    auto general = [&](Argument::Texture view) {
+        return barrier.get_layout(reinterpret_cast<const Texture *>(view.handle), view.level) == VK_IMAGE_LAYOUT_GENERAL;
+    };
+    uint16_t mask = 0u;
+    for (auto i = 0u; i < colors.size(); ++i) {
+        if (general(colors[i])) { mask |= 1u << i; }
+    }
+    if (depth.handle != invalid_resource_handle && general(depth)) { mask |= 1u << 8u; }
+    return mask;
+}
+
+uint8_t raster_blend_mask(Device *device, const RasterState &state, luisa::span<const Argument::Texture> rtv_textures) {
+    auto all_mask = raster::color_mask(static_cast<uint32_t>(rtv_textures.size()));
+    auto active_mask = state.blend_state.enable_blend ? static_cast<uint8_t>(state.blend_state.target_mask & all_mask) : uint8_t{};
+    if (active_mask) {
+        LUISA_ASSERT(active_mask == all_mask || device->enabled_features().independentBlend,
+                     "Vulkan per-target blending requires independentBlend.");
+        raster::Attachments::validate_blend(active_mask, [&](uint32_t i) noexcept {
+            auto texture = reinterpret_cast<const Texture *>(rtv_textures[i].handle);
+            VkFormatProperties properties{};
+            vkGetPhysicalDeviceFormatProperties(device->physical_device(), Texture::to_vk_format(texture->format()), &properties);
+            return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0u;
+        });
+    }
+    return active_mask;
+}
 
 VkRenderPass create_raster_render_pass(
     Device *device,
     RasterState const &state,
     luisa::span<Argument::Texture const> rtv_textures,
-    Argument::Texture dsv_textures) {
+    Argument::Texture dsv_textures,
+    bool preserve_attachments, uint16_t general_mask) {
     VkAttachmentLoadOp color_attachment_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     VkAttachmentStoreOp color_attachment_store_op = VK_ATTACHMENT_STORE_OP_STORE;
-    VkImageLayout color_attachment_image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool blend = false;
     if (state.blend_state.enable_blend) {
         switch (state.blend_state.img_op) {
@@ -45,30 +70,51 @@ VkRenderPass create_raster_render_pass(
                 break;
         }
     }
-    // Samples can keep the color attachment contents, e.g. if they have previously written to the swap chain images
-    if (blend) {
+    // A DSL draw can leave any pixel untouched (viewport, coverage, discard
+    // or depth/stencil rejection), including draws with blending disabled.
+    if (blend || preserve_attachments) {
         color_attachment_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
-        color_attachment_image_layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
     }
-    luisa::fixed_vector<VkAttachmentDescription, 9> attachments;
+    auto multisample = state.sample_count > 1u;
+    luisa::fixed_vector<VkAttachmentDescription, 16> attachments;
+    luisa::fixed_vector<VkAttachmentReference, 8> resolves;
     luisa::fixed_vector<VkAttachmentReference, 8> color_references;
     VkAttachmentReference depth_reference{};
     VkAttachmentReference *depth_reference_ptr{};
+    auto color_layout = [general_mask](size_t index) {
+        return (general_mask & (1u << index)) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    };
     for (auto &i : rtv_textures) {
         auto attach_idx = attachments.size();
         auto &a = attachments.emplace_back();
         auto tex = reinterpret_cast<Texture *>(i.handle);
         a.format = Texture::to_vk_format(tex->format());
-        a.samples = VK_SAMPLE_COUNT_1_BIT;
-        a.loadOp = color_attachment_load_op;
-        a.storeOp = color_attachment_store_op;
+        a.samples = static_cast<VkSampleCountFlagBits>(state.sample_count);
+        a.loadOp = multisample ? VK_ATTACHMENT_LOAD_OP_CLEAR : color_attachment_load_op;
+        a.storeOp = multisample ? VK_ATTACHMENT_STORE_OP_DONT_CARE : color_attachment_store_op;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        a.initialLayout = color_attachment_image_layout;
-        a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        auto layout = multisample ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : color_layout(attach_idx);
+        a.initialLayout = multisample ? VK_IMAGE_LAYOUT_UNDEFINED : layout;
+        a.finalLayout = layout;
         auto &color_reference = color_references.emplace_back();
         color_reference.attachment = attach_idx;
-        color_reference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color_reference.layout = layout;
+    }
+    // The framebuffer stores the multisampled colors first, followed by
+    // one single-sampled destination per color in the same order.
+    if (multisample) {
+        for (auto i = 0u; i < color_references.size(); ++i) {
+            resolves.emplace_back(VkAttachmentReference{static_cast<uint32_t>(attachments.size()),
+                                                        color_layout(i)});
+            auto &a = attachments.emplace_back();
+            a.format = attachments[i].format;
+            a.samples = VK_SAMPLE_COUNT_1_BIT;
+            a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            a.initialLayout = a.finalLayout = color_layout(i);
+        }
     }
     // DSV
     if (dsv_textures.handle != invalid_resource_handle) {
@@ -77,20 +123,29 @@ VkRenderPass create_raster_render_pass(
         auto tex = reinterpret_cast<Texture *>(dsv_textures.handle);
         a.format = Texture::to_vk_format(tex->format());
         a.samples = VK_SAMPLE_COUNT_1_BIT;
-        if (state.depth_state.enable_depth) {
-            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            a.storeOp = state.depth_state.write ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            a.stencilStoreOp = state.depth_state.write ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        if (preserve_attachments) {
+            // DONT_CARE would invalidate previous contents even for read-only
+            // tests. NONE avoids the store while preserving those contents.
+            auto read_only = raster::read_only_depth(state) && device->store_op_none_enabled();
+            a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.storeOp = a.stencilStoreOp = read_only ?
+                                               VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+            a.initialLayout = read_only ? kReadOnlyDepthLayout : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        } else if (state.depth_state.enable_depth) {
+            a.loadOp = a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.storeOp = a.stencilStoreOp = state.depth_state.write ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         } else {
             a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             a.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            a.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
-        a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        if (general_mask & (1u << 8u)) {
+            a.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        a.finalLayout = a.initialLayout;
         depth_reference.attachment = attach_idx;
         depth_reference.layout = a.finalLayout;
         depth_reference_ptr = &depth_reference;
@@ -104,33 +159,27 @@ VkRenderPass create_raster_render_pass(
     subpass_description.pInputAttachments = nullptr;
     subpass_description.preserveAttachmentCount = 0;
     subpass_description.pPreserveAttachments = nullptr;
-    subpass_description.pResolveAttachments = nullptr;
-    std::array<VkSubpassDependency, 2> dependencies{};
-
-    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    dependencies[0].dstSubpass = 0;
-    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    dependencies[0].srcAccessMask = VK_ACCESS_NONE_KHR;
-    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
-    dependencies[1].srcSubpass = 0;
-    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    dependencies[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-    dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
-
+    subpass_description.pResolveAttachments = multisample ? resolves.data() : nullptr;
     VkRenderPassCreateInfo render_pass_create_info = {};
     render_pass_create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
     render_pass_create_info.attachmentCount = static_cast<uint32_t>(attachments.size());
     render_pass_create_info.pAttachments = attachments.data();
     render_pass_create_info.subpassCount = 1;
     render_pass_create_info.pSubpasses = &subpass_description;
-    render_pass_create_info.dependencyCount = static_cast<uint32_t>(dependencies.size());
-    render_pass_create_info.pDependencies = dependencies.data();
+    // The command buffer tracks attachment layouts across all raster paths.
+    // Only transient MSAA images are outside its explicit barriers.
+    VkSubpassDependency dep{};
+    // A cached framebuffer can reuse temporary images between scenes.
+    // Order the next clear after the previous color writes and resolve.
+    if (multisample) {
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        render_pass_create_info.pDependencies = &dep;
+        dep.srcStageMask = dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.srcAccessMask = dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        render_pass_create_info.dependencyCount = 1u;
+    }
     VkRenderPass render_pass;
     VK_CHECK_RESULT(vkCreateRenderPass(device->logic_device(), &render_pass_create_info, Device::alloc_callbacks(), &render_pass));
     return render_pass;
@@ -142,8 +191,8 @@ luisa::vector<std::byte> build_raster_pipeline_key(
     luisa::span<Argument::Texture const> rtv_textures,
     Argument::Texture dsv_texture,
     luisa::span<uint const> strides,
-    VkPipelineVertexInputStateCreateInfo &vertex_input_create_info) {
-    size_t key_size = 0;
+    VkPipelineVertexInputStateCreateInfo &vertex_input_create_info, uint16_t general_mask) {
+    size_t key_size = sizeof(general_mask);
     vertex_input_create_info = VkPipelineVertexInputStateCreateInfo{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     // compute size
@@ -201,7 +250,9 @@ luisa::vector<std::byte> build_raster_pipeline_key(
             std::memcpy(ptr, &desc, sizeof(desc));
             ptr += sizeof(desc);
         }
-        std::memcpy(ptr, &state, sizeof(state));
+        auto normalized = state;
+        normalized.blend_state.target_mask &= raster::color_mask(static_cast<uint32_t>(rtv_textures.size()));
+        std::memcpy(ptr, &normalized, sizeof(normalized));
         ptr += sizeof(RasterState);
         for (auto &i : rtv_textures) {
             auto tex = reinterpret_cast<Texture const *>(i.handle);
@@ -214,6 +265,8 @@ luisa::vector<std::byte> build_raster_pipeline_key(
                               VK_FORMAT_UNDEFINED;
         std::memcpy(ptr, &dsv_format, sizeof(dsv_format));
         ptr += sizeof(dsv_format);
+        std::memcpy(ptr, &general_mask, sizeof(general_mask));
+        ptr += sizeof(general_mask);
         LUISA_ASSERT(ptr == result.data() + result.size());
     }
     return result;
@@ -273,19 +326,13 @@ RasterPipelineExtensionPlan plan_raster_pipeline_extensions(
     // A draw without an index buffer compares no index value at all.
     auto primitive_restart_enabled =
         index_buffer_present && state_requests_primitive_restart;
-    // A pipeline may only record the custom index when the draw recording can
-    // re-record it after vkCmdBindIndexBuffer; otherwise the value is discarded
-    // by that bind. The raster draw loop lives in `stream.cpp`, which does not
-    // call `cmd_set_primitive_restart_index` yet, so the recording point does
-    // not exist.
+    // Neither draw path records a custom index after binding the index buffer.
     constexpr auto restart_index_recordable = false;
     plan.primitive_restart = detail::plan_primitive_restart_index(
         gates.primitive_restart_index,
         restart_index_recordable,
         primitive_restart_enabled,
         requested_restart_index,
-        // Every RasterMesh index buffer is a BufferView<uint>, i.e.
-        // VK_INDEX_TYPE_UINT32.
         detail::primitive_restart_index_uint32);
     plan.uses_primitive_restart_index = plan.primitive_restart.record_command;
     // ---- extensions whose fast path this backend cannot enter --------------
@@ -298,16 +345,13 @@ RasterPipelineExtensionPlan plan_raster_pipeline_extensions(
     // `plan_multisampled_render_to_swapchain` receive them, so making one of
     // these extensions usable means changing exactly one argument here.
     //
-    //  * VK_EXT_custom_resolve: `DrawRasterSceneCommand` has render targets and
-    //    one depth buffer, no resolve attachment; the raster path records
-    //    vkCmdBeginRenderPass (not vkCmdBeginRendering); and every attachment is
-    //    created with VK_SAMPLE_COUNT_1_BIT. The fallback is the current
-    //    `pResolveAttachments = nullptr` render pass.
+    // A classic render pass performs the fixed-function resolve. A custom
+    // resolve would require dynamic rendering and a resolve shader.
     plan.custom_resolve = detail::plan_custom_resolve(
         gates.custom_resolve,
-        /*command_has_resolve_attachment=*/false,
+        state.sample_count > 1u,
         /*record_path_is_dynamic_rendering=*/false,
-        /*rasterization_samples=*/1u);
+        state.sample_count);
     //  * VK_EXT_fragment_density_map_offset: no fragment density map attachment
     //    (VK_EXT_fragment_density_map is not negotiated), so
     //    fragmentDensityOffsetCount must be 0 (VUID-...-fragmentDensityMapOffsets-06503).
@@ -339,7 +383,7 @@ RasterPipelineExtensionPlan plan_raster_pipeline_extensions(
             gates.multisampled_render_to_swapchain,
             /*single_sampled_extension_enabled=*/false,
             /*renders_to_swapchain_image=*/false,
-            /*rasterization_samples=*/1u);
+            state.sample_count);
     // ---- dynamic state -----------------------------------------------------
     // Neither of these two extensions contributes a VkDynamicState entry:
     // vkCmdSetPrimitiveRestartIndexEXT overrides command-buffer state without

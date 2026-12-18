@@ -1,7 +1,8 @@
 #pragma once
 #include <Resource/Resource.h>
-#include <luisa/vstl/spin_mutex.h>
+#include <mutex>
 #include <luisa/core/first_fit.h>
+#include <set>
 namespace lc::dx {
 
 class DescriptorHeap final : public Resource {
@@ -12,10 +13,11 @@ private:
     D3D12_GPU_DESCRIPTOR_HANDLE hGPUHeapStart;
     uint HandleIncrementSize;
     uint32_t numDescriptors;
-    vstd::vector<uint32_t> freeList;
+    std::set<uint32_t> freeList;
     uint32_t allocIndex;
-    vstd::spin_mutex heapMtx;
+    std::mutex heapMtx;
     luisa::FirstFit subAlloc;
+    std::set<uint32_t> table_offsets;
 
 public:
 

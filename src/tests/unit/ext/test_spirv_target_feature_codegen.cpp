@@ -2772,6 +2772,8 @@ int main(int argc, char *argv[]) {
     // 4A.1: the backend-owned dispatch-bounds predicate carries
     // OpExpectKHR(false) only when the negotiated feature is on.
     "spirv_dispatch_bounds_expect_assume_is_gated"_test = [] {
+        // Inspect the emitter before the full preset can strip OpExpectKHR.
+        ScopedEnvironmentVariable opt_level{"LUISA_SPIRV_OPT_LEVEL", "0"};
         constexpr auto enabled =
             lc::spirv::target_feature::shader_expect_assume;
         constexpr auto features =
@@ -2796,7 +2798,7 @@ int main(int argc, char *argv[]) {
         expect(!contains(off.text, "OpExpectKHR"));
         expect(!contains(off.text, "ExpectAssumeKHR"));
         expect(!contains(off.text, "SPV_KHR_expect_assume"));
-        for (auto level : {0, 2}) {
+        for (auto level : {0, 2, 3}) {
             auto words = on.words;
             lc::spirv::SpirvOptimizerOptions options;
             options.level = level;
@@ -2882,6 +2884,9 @@ int main(int argc, char *argv[]) {
             return compile_spirv_fixture(
                 kernel, lc::spirv::SpirvTargetFeatures{});
         }();
+        // Compare the compute preset against O0 even when the outer test
+        // matrix selects O0 or the full preset (which removes expect hints).
+        ScopedEnvironmentVariable compute_level{"LUISA_SPIRV_OPT_LEVEL", "2"};
         auto opt_on = compile_spirv_fixture(kernel, features);
         auto opt_off = compile_spirv_fixture(
             kernel, lc::spirv::SpirvTargetFeatures{});

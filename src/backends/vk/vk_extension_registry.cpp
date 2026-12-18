@@ -111,6 +111,7 @@ LC_VK_OPTIONAL_EXTENSION_SWITCH(texture_compression_astc_3d, enable_texture_comp
 LC_VK_OPTIONAL_EXTENSION_SWITCH(pipeline_library_group_handles, enable_pipeline_library_group_handles)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(external_memory_metal, enable_external_memory_metal)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(depth_clamp_zero_one, enable_depth_clamp_zero_one)
+LC_VK_OPTIONAL_EXTENSION_SWITCH(conservative_rasterization, enable_conservative_rasterization)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(maintenance8, enable_maintenance8)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(maintenance9, enable_maintenance9)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(maintenance10, enable_maintenance10)
@@ -749,6 +750,11 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT>,
      check_single_bit<VkPhysicalDeviceFrameBoundaryFeaturesEXT,
                       &VkPhysicalDeviceFrameBoundaryFeaturesEXT::frameBoundary>},
+    // Overestimate mode requires the extension name and no device feature struct.
+    {OptionalExtension::CONSERVATIVE_RASTERIZATION,
+     VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME, nullptr, nullptr,
+     requested_conservative_rasterization,
+     VK_STRUCTURE_TYPE_MAX_ENUM, nullptr, nullptr},
 };
 
 inline constexpr size_t descriptor_count =

@@ -5,6 +5,7 @@
 #include <luisa/core/stl/hash.h>
 #include <luisa/runtime/rhi/pixel.h>
 #include <luisa/backends/ext/raster_cmd.h>
+#include "../common/raster_pipeline_state.h"
 
 #include "metal_accel.h"
 #include "metal_bindless_array.h"
@@ -234,6 +235,7 @@ bool MetalRasterShader::matches_mesh_format(const MeshFormat &mesh_format) const
 
 MetalRasterShader::Pipeline
 MetalRasterShader::_create_pipeline(const PipelineKey &key) const noexcept {
+    LUISA_ASSERT(key.state.sample_count == 1u, "Metal XIR raster does not support multisampled scenes.");
     LUISA_ASSERT(!key.state.conservative,
                  "Metal raster AIR does not support conservative rasterization.");
     LUISA_ASSERT(key.state.topology == TopologyType::Triangle ||
@@ -250,14 +252,13 @@ MetalRasterShader::_create_pipeline(const PipelineKey &key) const noexcept {
     for (auto i = 0u; i < key.color_count; i++) {
         auto attachment = color_attachments->object(i);
         attachment->setPixelFormat(key.color_formats[i]);
-        attachment->setBlendingState(
-            key.state.blend_state.enable_blend ?
-                MTL4::BlendStateEnabled :
-                MTL4::BlendStateDisabled);
-        if (key.state.blend_state.enable_blend) {
-            auto operation = blend_operation(key.state.blend_state.op);
-            auto source = blend_factor(key.state.blend_state.prim_op);
-            auto destination = blend_factor(key.state.blend_state.img_op);
+        auto &blend = key.state.blend_state;
+        auto slot_blend = blend.enable_blend && (blend.target_mask & (1u << i)) != 0u;
+        attachment->setBlendingState(slot_blend ? MTL4::BlendStateEnabled : MTL4::BlendStateDisabled);
+        if (slot_blend) {
+            auto operation = blend_operation(blend.op);
+            auto source = blend_factor(blend.prim_op);
+            auto destination = blend_factor(blend.img_op);
             attachment->setRgbBlendOperation(operation);
             attachment->setAlphaBlendOperation(operation);
             attachment->setSourceRGBBlendFactor(source);
@@ -357,15 +358,13 @@ MetalRasterShader::Pipeline MetalRasterShader::pipeline(
     LUISA_ASSERT(vertex_strides.size() <= PipelineKey{}.vertex_strides.size(),
                  "Metal raster pipeline received more than 4 vertex streams.");
     PipelineKey key{};
+    LUISA_ASSERT(color_targets.size() <= key.color_formats.size(), "Too many Metal raster color targets.");
     key.color_count = static_cast<uint8_t>(color_targets.size());
     key.vertex_stream_count = static_cast<uint8_t>(vertex_strides.size());
     key.depth_format = depth_target == nullptr ?
                            MTL::PixelFormatInvalid :
                            depth_target->pixel_format();
-    key.state = state;
-    // The stencil reference is dynamic render-encoder state and does not
-    // participate in Metal depth-stencil pipeline creation.
-    key.state.stencil_state.reference = 0u;
+    key.state = lc::raster::pipeline_state(state, key.color_count);
     for (auto i = 0u; i < vertex_strides.size(); i++) {
         LUISA_ASSERT(vertex_strides[i] != 0u,
                      "Metal vertex stream {} has a zero stride.", i);

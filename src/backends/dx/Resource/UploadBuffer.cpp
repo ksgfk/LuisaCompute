@@ -1,4 +1,5 @@
 #include <Resource/UploadBuffer.h>
+#include <luisa/core/logging.h>
 namespace lc::dx {
 UploadBuffer::UploadBuffer(
     Device *device,
@@ -7,12 +8,14 @@ UploadBuffer::UploadBuffer(
     : Buffer(device),
       allocHandle(allocator),
       byteSize(byteSize) {
+    auto capacity = CalcAlign(std::max<uint64>(byteSize, 4u), 4u);
+    LUISA_ASSERT(capacity >= byteSize, "DX upload buffer capacity overflow.");
     if (allocator) {
         ID3D12Heap *heap;
         uint64 offset;
         allocHandle.allocateHandle = allocator->AllocateBufferHeap(
-            device, "upload buffer", byteSize, D3D12_HEAP_TYPE_UPLOAD, &heap, &offset);
-        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(byteSize);
+            device, "upload buffer", capacity, D3D12_HEAP_TYPE_UPLOAD, &heap, &offset);
+        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(capacity);
         ThrowIfFailed(device->device->CreatePlacedResource(
             heap, offset,
             &buffer,
@@ -21,7 +24,7 @@ UploadBuffer::UploadBuffer(
             IID_PPV_ARGS(&allocHandle.resource)));
     } else {
         auto prop = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(byteSize);
+        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(capacity);
         ThrowIfFailed(device->device->CreateCommittedResource(
             &prop,
             D3D12_HEAP_FLAG_NONE,

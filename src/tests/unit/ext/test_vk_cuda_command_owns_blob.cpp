@@ -331,7 +331,8 @@ int main() {
         expect(a->argument_usages().size() == 20u && b->argument_usages().size() == 20u);
         auto same = true;
         for (auto i = 0u; i < 20u; ++i) {
-            same &= (a->argument_usages()[i] == b->argument_usages()[i]);
+            auto expected = i % 2u == 0u ? Usage::READ : Usage::WRITE;
+            same &= a->argument_usages()[i] == expected && b->argument_usages()[i] == expected;
         }
         expect(same);
     };

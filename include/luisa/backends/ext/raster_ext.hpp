@@ -35,10 +35,7 @@ namespace detail {
 }
 }// namespace detail
 
-// JIT route: compile the kernel's two stages and create the pipeline in memory.
-// Provided by dx and metal4. **vk requires the AOT route below** - its
-// `create_raster_shader` asserts `ShaderOption::compile_only`, which this overload
-// leaves at its default `false`, so calling it on vk aborts.
+// Compile the two raster stages in memory on dx, native XIR vk or metal4.
 template<typename V, typename P>
 [[nodiscard]] typename RasterKernel<V, P>::RasterShaderType Device::compile(
     const RasterKernel<V, P> &kernel,
@@ -49,9 +46,9 @@ template<typename V, typename P>
         kernel.vert(), kernel.pixel(), option);
 }
 
-// AOT route: serialize the pipeline under `serialization_path` without creating it;
-// `load_raster_shader<Args...>()` creates the object later. This is the only route on
-// vk, and it works on dx and metal4 too.
+// Serialize the raster shader under `serialization_path` for later creation
+// with `load_raster_shader<Args...>()`. Native XIR on dx and vk supports
+// both in-memory compilation and this ahead-of-time route.
 template<typename V, typename P>
 void Device::compile_to(
     const RasterKernel<V, P> &kernel,

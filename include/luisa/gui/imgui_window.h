@@ -37,10 +37,10 @@ public:
         /// Render the ImGui draw data with rasterization instead of the legacy
         /// ray-tracing path (which rebuilds an acceleration structure and mesh
         /// every frame and depth-peels with per-pixel rays). Uses the GPU's
-        /// fixed-function rasterizer when the backend provides a JIT raster
-        /// pipeline, and otherwise uses a tiled compute rasterizer so backends
-        /// without RasterExt (e.g. HIP, CUDA, Vulkan, fallback) never require
-        /// ray-tracing support to render ImGui.
+        /// fixed-function rasterizer on JIT raster backends including DX12
+        /// and Vulkan. The tiled compute rasterizer lets backends without
+        /// RasterExt (e.g. HIP, CUDA, fallback) render ImGui without
+        /// ray-tracing support.
         bool rasterization{true};
         bool docking{true};
         bool multi_viewport{true};

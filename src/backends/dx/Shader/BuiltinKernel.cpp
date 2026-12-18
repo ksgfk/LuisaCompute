@@ -124,7 +124,7 @@ template<typename BuiltinFn>
 
 ComputeShader *BuiltinKernel::load_bindless_set_kernel(Device *device) {
     return load_native_builtin(
-        device, "bindless_upload"sv, "load_bdls.dxil"sv, luisa::uint3(256u, 1u, 1u),
+        device, "bindless_upload_raw12"sv, "load_bdls.dxil"sv, luisa::uint3(256u, 1u, 1u),
         [](const lc::dxil::DxilTarget &target) noexcept {
             return lc::dxil::build_native_builtin_bindless_upload(target);
         });

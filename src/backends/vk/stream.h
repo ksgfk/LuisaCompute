@@ -192,6 +192,16 @@ struct CommandBufferState {
     // first batch that reaches it and reused for the lifetime of this state.
     luisa::unique_ptr<IndirectCopyCommandBuffer> indirect_copy_commands;
     vstd::vector<VkImageView> img_views;
+    // Each pooled command buffer state is exclusively owned until its fence.
+    struct MultisampleImage {
+        AllocatedImage image;
+        VkFormat format;
+        uint32_t width, height, samples;
+        bool busy{};
+    };
+    vstd::vector<MultisampleImage> multisample_images;
+    vstd::vector<vstd::unique_ptr<DefaultBuffer>> raster_indirect_buffers;
+    size_t raster_indirect_cursor{};
     vstd::vector<std::pair<void *, vstd::func_ptr_t<void(Stream *, CommandBufferState *, void *)>>> dispose_pool;
     vstd::vector<vstd::function<void()>> callbacks;
     // What is already bound at each Vulkan bind point of the command buffer this

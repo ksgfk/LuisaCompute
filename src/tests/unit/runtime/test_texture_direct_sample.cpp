@@ -282,7 +282,8 @@ void test_texture_direct_sample(Device &device) {
         auto single_img = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(4u));
         auto dual_img = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(4u));
         auto dyn_img = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(4u));
-        auto mixed_img = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(4u));
+        // DX requires simultaneous access for an overlapping SRV and UAV.
+        auto mixed_img = device.create_image<float>(PixelStorage::FLOAT4, make_uint2(4u), 1u, device.backend_name() == "dx");
 
         luisa::vector<float4> src(16u, make_float4(0.25f, 0.5f, 0.75f, 1.0f));
         src[5u] = make_float4(0.9f, 0.2f, 0.1f, 1.0f);

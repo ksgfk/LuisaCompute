@@ -26,9 +26,9 @@ namespace lc::vk::detail {
 // is unit testable without a Vulkan device.
 //
 // Not used by this backend: vkCmdBindVertexBuffers3KHR / vkCmdBindIndexBuffer3KHR
-// and vkCmdDrawIndirect2KHR. The raster path binds vertex/index buffers with the
-// classic commands and draws with non-indirect vkCmdDraw/vkCmdDrawIndexed, so
-// there is no device-address variant to substitute.
+// and vkCmdDrawIndirect2KHR. The native raster path binds vertex and index
+// buffers by handle and builds indirect draw records in command-local scratch
+// storage. It uses the core indirect commands on all devices.
 
 // ---------------------------------------------------------------------------
 // VkAddressCommandFlagsKHR

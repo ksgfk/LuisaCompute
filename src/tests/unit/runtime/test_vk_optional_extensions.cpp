@@ -69,6 +69,7 @@ public:
     LC_TEST_DISABLE(enable_pipeline_library_group_handles)
     LC_TEST_DISABLE(enable_external_memory_metal)
     LC_TEST_DISABLE(enable_depth_clamp_zero_one)
+    LC_TEST_DISABLE(enable_conservative_rasterization)
     LC_TEST_DISABLE(enable_maintenance8)
     LC_TEST_DISABLE(enable_maintenance9)
     LC_TEST_DISABLE(enable_maintenance10)
@@ -202,6 +203,7 @@ void check_status_consistency(Device &device, bool expect_none_enabled) {
     } else {
         expect(!ext->is_active("VK_KHR_unified_image_layouts"));
     }
+    expect((device.query("conservative_raster") == "true") == ext->is_enabled("VK_EXT_conservative_rasterization"));
     if (expect_none_enabled) {
         expect(enabled_count == 0u)
             << "a device created with every switch off must enable nothing";

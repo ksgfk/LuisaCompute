@@ -4,16 +4,15 @@ namespace lc::validation {
 using namespace luisa::compute;
 using namespace luisa;
 class VkCudaInteropImpl : public VkCudaInterop {
-public:
+    DeviceInterface *_device;
     VkCudaInterop *impl{nullptr};
 
-    explicit VkCudaInteropImpl(VkCudaInterop *native) noexcept : impl{native} {}
+public:
+    VkCudaInteropImpl(DeviceInterface *device, VkCudaInterop *native) noexcept : _device{device}, impl{native} {}
 
     BufferCreationInfo create_interop_buffer(const Type *element, size_t elem_count) noexcept override;
     BufferCreationInfo create_interop_buffer_from_cuda(
-        const Type *element, size_t elem_count, uint64_t *cuda_device_ptr) noexcept override {
-        return impl->create_interop_buffer_from_cuda(element, elem_count, cuda_device_ptr);
-    }
+        const Type *element, size_t elem_count, uint64_t *cuda_device_ptr) noexcept override;
     ResourceCreationInfo create_interop_texture(
         PixelFormat format, uint dimension,
         uint width, uint height, uint depth,
@@ -40,7 +39,7 @@ public:
         return impl->cuda_device_index();
     }
     DeviceInterface *device() noexcept override {
-        return impl->device();
+        return _device;
     }
     bool cuda_kernel_launch_supported() const noexcept override {
         return impl->cuda_kernel_launch_supported();

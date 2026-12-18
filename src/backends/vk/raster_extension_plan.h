@@ -39,24 +39,11 @@ namespace lc::vk::detail {
 // is only expressible through the command, and the pipeline keeps its static
 // `primitiveRestartEnable`.
 //
-// The public raster API (`RasterState`, `RasterMesh`) has no restart index at
-// all and only ever uses list topologies with `primitiveRestartEnable` left at
-// VK_FALSE, so the backend currently requests the type-derived default. Two
-// facts still have to be planned correctly for the day that changes:
-//
-//   * the index buffer is bound by `stream.cpp`, *after* the point where the
-//     backend binds the graphics pipeline, and binding an index buffer
-//     invalidates a previously recorded custom index ("Default values are
-//     applied when binding an index buffer"). The command is therefore only
-//     useful when the draw recording can re-record it after that bind, which is
-//     why `command_recording_available` is part of the plan instead of being
-//     assumed,
-//   * when the command is unavailable the driver uses the type-derived index,
-//     so a request for any *other* value silently degrades. The plan reports
-//     that degradation instead of pretending the request was honoured.
+// The public raster API only supports list topologies with restart disabled.
+// Binding an index buffer restores the type-derived default, so a custom
+// index would require a recording point after that bind.
 
-// Vulkan derives the restart index from the index type; `RasterMesh` index
-// buffers are always `BufferView<uint>` (VK_INDEX_TYPE_UINT32).
+// Vulkan derives the default restart index from the bound index type.
 inline constexpr uint32_t primitive_restart_index_uint16 = 0xFFFFu;
 inline constexpr uint32_t primitive_restart_index_uint32 = 0xFFFFFFFFu;
 
@@ -269,13 +256,8 @@ plan_depth_clamp(
 // ---------------------------------------------------------------------------
 // VK_EXT_custom_resolve
 // ---------------------------------------------------------------------------
-// A shader-provided resolve needs three things this backend does not have:
-//
-//   * a resolve attachment on the draw. `DrawRasterSceneCommand` carries up to
-//     eight render-target views and one depth/stencil view and nothing else -
-//     `create_raster_render_pass` therefore always leaves
-//     `pResolveAttachments` null and every attachment is created with
-//     VK_SAMPLE_COUNT_1_BIT, so there is no multisample attachment to resolve,
+// A multisampled XIR scene uses pResolveAttachments for an ordinary
+// fixed-function resolve. Shader-provided resolves still have two constraints:
 //   * `vkCmdBeginCustomResolveEXT` may only be recorded inside a render pass
 //     instance started by vkCmdBeginRendering
 //     (VUID-vkCmdBeginCustomResolveEXT-commandBuffer-11517), while the raster
@@ -289,7 +271,7 @@ plan_depth_clamp(
 // selects the existing fixed-function `pResolveAttachments` behaviour.
 enum class CustomResolveStatus : uint8_t {
     DISABLED_EXTENSION,
-    // The draw has no resolve attachment (the public API cannot express one).
+    // A single-sampled scene has no resolve attachment.
     NO_RESOLVE_ATTACHMENT,
     // A resolve attachment exists but the render pass instance is a classic
     // VkRenderPass, so vkCmdBeginCustomResolveEXT must not be recorded.
@@ -566,9 +548,8 @@ plan_pipeline_library_group_handles(
 // to run `rasterizationSamples` samples against a single-sampled attachment -
 // can also target swapchain images. Two prerequisites are outside this backend:
 // the swapchain creation flags belong to `swapchain.cpp`, and the MSRTSS
-// extension itself is not part of the optional-extension registry. The raster
-// path additionally creates every attachment with VK_SAMPLE_COUNT_1_BIT, so
-// there is no multisampled subpass to downgrade.
+// extension itself is not part of the optional-extension registry. Native
+// XIR multisample scenes use explicit offscreen images for the samples.
 enum class MultisampledRenderToSwapchainStatus : uint8_t {
     DISABLED_EXTENSION,
     // VK_EXT_multisampled_render_to_single_sampled is not enabled, so the

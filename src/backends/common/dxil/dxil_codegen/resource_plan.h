@@ -163,6 +163,7 @@ struct DxilResourcePlan {
     luisa::vector<DxilResourceEntry> resources;
     // Read/write barrier source, parallel to the AST kernel arguments.
     vstd::vector<std::pair<luisa::compute::Variable, luisa::compute::Usage>> argument_usages;
+    vstd::vector<uint8_t> sampled_textures;
     // Global bindless descriptor heaps, in property/DX-binding order (buffer,
     // texture2D, texture3D). `bindless_count()` is exactly what
     // `ComputeShader::compile_native_dxil` persists and what `CommandBuffer.cpp`

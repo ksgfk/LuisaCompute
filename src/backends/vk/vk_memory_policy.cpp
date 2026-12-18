@@ -65,7 +65,8 @@ PolicyBuffer::PolicyBuffer(
     MemoryInitPolicy init) noexcept
     : Buffer{device, byte_size,
              vk_memory_policy_detail::word_addressable_size(byte_size),
-             vk_memory_policy_detail::device_address_capable(device)} {
+             vk_memory_policy_detail::device_address_capable(device),
+             usage2 ? usage2 : usage} {
     LUISA_ASSERT(device != nullptr, "A Vulkan buffer needs a live device.");
     // The dedicated allocation backs the *padded* range, so the base class can
     // prove every byte a word-addressed descriptor may name, exactly like the

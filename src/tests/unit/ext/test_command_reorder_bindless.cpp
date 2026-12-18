@@ -760,6 +760,7 @@ int main() {
     "buffer_ranges_are_safe_near_uint64_limit"_test = [] {
         constexpr auto buffer = 80u;
         constexpr auto max_offset = std::numeric_limits<size_t>::max();
+        // Isolate device range hazards from host upload/download aliasing.
         std::array<std::byte, 8u> upload_data{};
         std::array<std::byte, 8u> download_data{};
 
@@ -848,6 +849,24 @@ int main() {
             expect(link->cmd == &second);
             expect(link->p_next == nullptr);
         }
+    };
+
+    "raster_indirect_counts_follow_gpu_writes"_test = [] {
+        constexpr auto buffer = 81u;
+        auto state = std::make_shared<FakeReorderState>();
+        Reorder reorder{FakeReorderFuncTable{state}};
+        MeshFormat mesh_format;
+        auto draw = make_empty_raster_dispatch(82u, mesh_format);
+        auto counts = BufferView<uint2>{nullptr, buffer, sizeof(uint2), sizeof(uint2), 1u, 2u};
+        luisa::vector<RasterMesh> scene;
+        scene.emplace_back(luisa::span<const VertexBufferView>{}, 3u, 1u, 0u).set_indirect_counts(counts);
+        draw.set_scene(std::move(scene));
+        auto upload_data = make_uint2(3u, 1u);
+        BufferUploadCommand upload{buffer, sizeof(uint2), sizeof(uint2), &upload_data};
+        reorder.visit(&upload);
+        reorder.visit(&draw);
+        expect(draw.has_indirect());
+        expect(reorder.command_lists().size() == 2u);
     };
 
     "raster_captured_resource_participates_in_reordering"_test = [] {

@@ -40,6 +40,9 @@
 #include "../common/argument_block_layout.h"
 #include "../common/shader_print_formatter.h"
 #include "raster_shader.h"
+#include "raster_pipeline.h"
+#include "xir_raster_draw.h"
+#include "../common/shader_abi/raster_draw.h"
 #include "native_shader_ext.h"
 #include "native_raster_shader.h"
 #include "../../common/env_flag.h"
@@ -405,7 +408,7 @@ static void ensure_indirect_header_initialized(
     if (!buffer->claim_indirect_header_initialization()) { return; }
     auto whole_buffer = BufferView{buffer, 0u, buffer->byte_size()};
     command_buffer->resource_barrier->record(
-        whole_buffer, ResourceBarrier::Usage::kCopyDest);
+        whole_buffer, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
     command_buffer->resource_barrier->update_states(
         command_buffer->cmdbuffer());
     vkCmdFillBuffer(
@@ -982,7 +985,7 @@ struct ResourceBarrierVisitor {
             rt, bf.level,
             descriptor_roles.sampled,
             descriptor_roles.storage,
-            read_usage, uav_usage);
+            read_usage, uav_usage, argument.texture_base_only());
     }
     void operator()(Argument::BindlessArray const &bf) {
         auto &argument = arguments.next_bindless_array();
@@ -1300,6 +1303,7 @@ struct BindPropVisitor {
             shader, bindings, desc_index, argument.var_usage,
             "descriptor binding");
         auto bind_view = [&](uint32_t idx, bool writable) {
+            auto level_count = writable || argument.texture_base_only() ? 1u : tex->mip() - bf.level;
             VkImageViewCreateInfo imgview_create_info{
                 VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                 nullptr,
@@ -1309,16 +1313,15 @@ struct BindPropVisitor {
                 Texture::to_vk_format(tex->format()),
                 VkComponentMapping{VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
                 VkImageSubresourceRange{
-                    tex->get_aspect(),
+                    tex->get_aspect() & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : tex->get_aspect(),
                     bf.level,
-                    writable ? 1u : tex->mip() - bf.level,
+                    level_count,
                     0,
                     1}};
             VkImageView img_view;
             VK_CHECK_RESULT(vkCreateImageView(cmdbuffer->device()->logic_device(), &imgview_create_info, Device::alloc_callbacks(), &img_view));
             img_views->emplace_back(img_view);
             auto image_descs = cmdbuffer->temp_desc->allocate_memory<VkDescriptorImageInfo>();
-            auto level_count = writable ? 1u : tex->mip() - bf.level;
             *image_descs = VkDescriptorImageInfo{
                 VkSampler{nullptr},
                 img_view,
@@ -2056,6 +2059,7 @@ CommandBufferState::~CommandBufferState() {
     }
     retained_pipelines.clear();
     if (device != nullptr) {
+        for (auto &entry : multisample_images) { device->allocator().destroy_image(entry.image); }
         auto vk_dev = device->logic_device();
         if (timestamp_pool != VK_NULL_HANDLE) {
             vkDestroyQueryPool(vk_dev, timestamp_pool, Device::alloc_callbacks());
@@ -2203,6 +2207,13 @@ void CommandBufferState::reset_host_visible(Stream *stream, Device &device) {
         vkDestroyImageView(device.logic_device(), i, Device::alloc_callbacks());
     }
     img_views.clear();
+    // Framebuffers in dispose_pool and their views must retire first.
+    while (multisample_images.size() > 16u) {
+        device.allocator().destroy_image(multisample_images.back().image);
+        multisample_images.pop_back();
+    }
+    for (auto &image : multisample_images) image.busy = false;
+    raster_indirect_cursor = 0u;
     if (has_submitted_timestamps && timestamp_pool != VK_NULL_HANDLE && device.gpu_timeline() != nullptr) {
         luisa::vector<uint64_t> raw_ts(timestamp_cursor, 0ull);
         if (timestamp_cursor > 0u) {
@@ -4460,7 +4471,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                     // skipped consistently in the preprocess and execute passes
                     // below, which keeps the argument-block bookkeeping exact.
                     if (!c->is_native_shader()) {
-                        auto shader = reinterpret_cast<Shader const *>(c->handle());
+                        auto shader = reinterpret_cast<RasterShader const *>(c->handle());
                         dispatch_shader(command, c, shader);
                     }
                 }
@@ -5641,7 +5652,10 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
         return true;
     };
 
-    for (auto &&lst : cmd_lists) {
+    std::optional<XIRRasterDraw> xir_raster;
+    for (auto layer = cmd_lists.begin(); layer != cmd_lists.end(); ++layer) {
+        auto lst = *layer;
+        auto last_layer = layer;
         luisa::vector<TimelineCmdInfo> tl_layer_cmds;
         dispatch_offsets->clear();
         argument_scratch.push_bias_words.clear();
@@ -5820,10 +5834,36 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                     resource_barrier, cmd);
                             } else {
                                 auto shader = reinterpret_cast<RasterShader *>(cmd->handle());
-                                // `i->cmd` is this draw's command identity, the
-                                // one the sizing pass planned (the local `cmd`
-                                // shadows it with the typed pointer).
-                                preprocess_arguments(i->cmd, shader, cmd, true);
+                                preprocess_arguments(cmd, shader, cmd, true);
+                                if (shader->native_xir()) {
+                                    XIRRasterDraw::preprocess(*this, *shader, *cmd);
+                                    // Coalesce only consecutive, single-draw layers. All shader
+                                    // and mesh reads transition before the shared render pass.
+                                    // Keep the original layer boundaries for GPU timeline spans.
+                                    if (!tl_active && i == lst && !i->p_next && XIRRasterDraw::can_merge(*shader, *cmd)) {
+                                        while (last_layer + 1 != cmd_lists.end()) {
+                                            auto next = *(last_layer + 1);
+                                            if (!next || next->p_next) { break; }
+                                            auto draw = raster::continuation(*cmd, *next->cmd);
+                                            if (!draw || !XIRRasterDraw::can_merge(*shader, *draw)) { break; }
+                                            preprocess_arguments(draw, shader, draw, true);
+                                            XIRRasterDraw::preprocess(*this, *shader, *draw);
+                                            ++last_layer;
+                                        }
+                                    }
+                                    break;
+                                }
+                                cmd->validate_legacy_raster_state();
+                            }
+                            for (auto &mesh : cmd->scene()) {
+                                for (auto &v : mesh.vertex_buffers()) {
+                                    resource_barrier->record(BufferView{reinterpret_cast<const Buffer *>(v.handle()), v.offset(), v.size()},
+                                                             ResourceBarrier::Usage::kVertexRead);
+                                }
+                                if (auto ib = raster::draw_range(mesh); ib.indexed() && ib.count) {
+                                    resource_barrier->record(BufferView{reinterpret_cast<const Buffer *>(ib.handle), ib.offset, ib.size_bytes()},
+                                                             ResourceBarrier::Usage::kIndexRead);
+                                }
                             }
                             for (auto &i : cmd->rtv_texs()) {
                                 auto tex = reinterpret_cast<Texture const *>(i.handle);
@@ -5935,12 +5975,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
 
         size_t dispatch_offset_index = 0u;
         detail::DispatchArgumentBlock const *encoded_block = nullptr;
-        auto set_dispatch_args = [&](
-                                     Command const *identity,
-                                     BindPropVisitor &visitor,
-                                     ShaderDispatchCommandBase const *c,
-                                     Shader const *shader,
-                                     const Buffer *indirect_source = nullptr) {
+        auto consume_dispatch_block = [&](Command const *identity) -> const detail::DispatchArgumentBlock & {
             LUISA_ASSERT(
                 dispatch_offset_index < dispatch_offsets->size(),
                 "Vulkan descriptor binding requested argument block {} from "
@@ -5956,6 +5991,12 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                 "Vulkan descriptor binding is about to bind another command's "
                 "argument block: the preprocessing and encoding passes of this "
                 "layer disagree about the command order.");
+            return block;
+        };
+        auto set_dispatch_args = [&](Command const *identity, BindPropVisitor &visitor,
+                                     ShaderDispatchCommandBase const *c, Shader const *shader,
+                                     const Buffer *indirect_source = nullptr) {
+            auto &block = consume_dispatch_block(identity);
             encoded_block = &block;
             return populate_dispatch_writes(
                 visitor, shader, c, block.offset, block.size, indirect_source);
@@ -6746,10 +6787,25 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         commands.buffer->device_address_capable() ?
                             commands.buffer->get_device_address() :
                             0u;
+                    auto dependent_records = !shader->printers().empty() ||
+                        std::ranges::any_of(shader->saved_arguments(), [](auto &arg) {
+                            return (luisa::to_underlying(arg.var_usage) & luisa::to_underlying(Usage::WRITE)) != 0u;
+                        });
                     for (auto command_index = 0u;
                          command_index <
                          indirect_plan.command_count;
                          ++command_index) {
+                        if (dependent_records && command_index != 0u) {
+                            // Every record can access the same writable descriptors.
+                            VkMemoryBarrier2 dependency{
+                                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT};
+                            VkDependencyInfo info{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1u, .pMemoryBarriers = &dependency};
+                            detail::cmd_pipeline_barrier(_cmdbuffer, device(), &info);
+                        }
                         auto source_record_index =
                             indirect_plan.source_record_offset +
                             command_index;
@@ -7186,6 +7242,32 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                         } break;
                         case to_underlying(CustomCommandUUID::RASTER_DRAW_SCENE): {
                             auto cmd = static_cast<DrawRasterSceneCommand const *>(c);
+                            if (!cmd->is_native_shader()) {
+                                auto shader = reinterpret_cast<RasterShader *>(cmd->handle());
+                                if (shader->native_xir()) {
+                                    if (!xir_raster) { xir_raster.emplace(); }
+                                    const DrawRasterSceneCommand *bound = nullptr;
+                                    for (;;) {
+                                        auto &block = consume_dispatch_block(cmd);
+                                        if (raster::has_primitives(*cmd) &&
+                                            (!bound || block.size || !raster::same_resources(*bound, *cmd))) {
+                                            BindPropVisitor visitor{};
+                                            visitor.device = device();
+                                            populate_dispatch_writes(visitor, shader, cmd, block.offset, block.size);
+                                            if (!shader->printers().empty()) {
+                                                xir_raster->bind_printers(*this, visitor.desc_set, visitor.desc_index);
+                                            }
+                                            bind_shader_desc(visitor, shader, VK_PIPELINE_BIND_POINT_GRAPHICS);
+                                            bound = cmd;
+                                        }
+                                        xir_raster->encode(*this, *shader, *cmd, layer == last_layer);
+                                        if (layer == last_layer) { break; }
+                                        cmd = static_cast<const DrawRasterSceneCommand *>((*++layer)->cmd);
+                                    }
+                                    break;
+                                }
+                                cmd->validate_legacy_raster_state();
+                            }
                             // A DSL raster draw binds its `RasterShader` through
                             // the saved-argument ABI; a native one has no such
                             // shader and asks its NativeRasterShader to bind
@@ -7194,6 +7276,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                             // was built for are resolved here.
                             auto shader = static_cast<RasterShader *>(nullptr);
                             auto native_shader = static_cast<NativeRasterShader *>(nullptr);
+                            auto general_mask = raster_general_layout_mask(*resource_barrier, cmd->rtv_texs(), cmd->dsv_tex());
                             VkRenderPass render_pass = VK_NULL_HANDLE;
                             // Vulkan bakes the vertex binding stride into the
                             // pipeline, so it must come from the meshes'
@@ -7231,7 +7314,7 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                 // against a null handle.
                                 render_pass = encode_native_raster_draw(
                                     device(), _state.get(), _cmdbuffer, cmd,
-                                    strides, &native_shader);
+                                    strides, general_mask, &native_shader);
                                 if (render_pass == VK_NULL_HANDLE) {
                                     LUISA_ERROR_WITH_LOCATION(
                                         "A native raster draw could not be "
@@ -7242,7 +7325,9 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                 }
                             } else {
                                 shader = reinterpret_cast<RasterShader *>(cmd->handle());
-                                auto pipe = shader->create_pipeline(cmd->rtv_texs(), cmd->dsv_tex(), cmd->mesh_format(), cmd->raster_state(), strides);
+                                auto pipe = shader->create_pipeline(cmd->rtv_texs(), cmd->dsv_tex(), cmd->mesh_format(), cmd->raster_state(), strides, general_mask);
+                                _state->retain_pipeline(pipe.pipeline_ref);
+                                _state->retain_pipeline(pipe.pass_ref);
                                 BindPropVisitor visitor{};
                                 visitor.device = device();
                                 // bind arguments (`i->cmd` is this draw's command
@@ -7406,11 +7491,15 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                             mesh.base_instance());
                                     } else {
                                         auto buffer = reinterpret_cast<Buffer *>(t.handle());
-                                        vkCmdBindIndexBuffer(_cmdbuffer, buffer->vk_buffer(), t.offset_bytes(), VK_INDEX_TYPE_UINT32);
+                                        constexpr auto type = sizeof(luisa::compute::buffer_element_t<T>) == 2u ?
+                                                                  VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+                                        LUISA_ASSERT(t.stride() == sizeof(luisa::compute::buffer_element_t<T>) && t.size() <= UINT32_MAX,
+                                                     "Invalid Vulkan raster index view.");
+                                        vkCmdBindIndexBuffer(_cmdbuffer, buffer->vk_buffer(), t.offset_bytes(), type);
                                         before_draw();
                                         vkCmdDrawIndexed(
                                             _cmdbuffer,
-                                            t.size_bytes() / sizeof(uint),
+                                            static_cast<uint32_t>(t.size()),
                                             mesh.instance_count(),
                                             0,
                                             mesh.vertex_offset(),
@@ -7427,18 +7516,6 @@ void CommandBuffer::execute(vstd::span<const luisa::unique_ptr<Command>> cmds) {
                                     static_cast<VkFramebuffer>(ptr),
                                     Device::alloc_callbacks());
                             });
-                            for (auto &i : cmd->rtv_texs()) {
-                                auto tex = reinterpret_cast<Texture const *>(i.handle);
-                                resource_barrier->force_refresh_layout(
-                                    tex, i.level,
-                                    VK_IMAGE_LAYOUT_GENERAL);
-                            }
-                            if (cmd->dsv_tex().handle != invalid_resource_handle) {
-                                auto tex = reinterpret_cast<Texture const *>(cmd->dsv_tex().handle);
-                                resource_barrier->force_refresh_layout(
-                                    tex, cmd->dsv_tex().level,
-                                    VK_IMAGE_LAYOUT_GENERAL);
-                            }
 
                         } break;
                 case to_underlying(CustomCommandUUID::VK_CUSTOM_DISPATCH): {

@@ -20,6 +20,7 @@ class CommandBufferBuilder {
 private:
     CommandBuffer const *_cb;
     ID3D12RootSignature *_bound_compute_root_sig{nullptr};
+    ID3D12RootSignature *_bound_graphics_root_sig{nullptr};
     ID3D12PipelineState *_bound_pso{nullptr};
     CommandBufferBuilder(CommandBuffer const *_cb);
     CommandBufferBuilder(CommandBufferBuilder const &) = delete;
@@ -30,14 +31,11 @@ private:
         size_t captured_begin = 0u,
         size_t captured_end = 0u,
         vstd::span<const uint8_t> captured_is_dynamic = {});
-    void set_raster_resources(
-        Shader const *s,
-        vstd::span<const BindProperty> resources);
-
 public:
     [[nodiscard]] CommandBuffer const *get_cb() const { return _cb; }
     void reset_pipeline_state() noexcept {
         _bound_compute_root_sig = nullptr;
+        _bound_graphics_root_sig = nullptr;
         _bound_pso = nullptr;
     }
 
@@ -56,14 +54,8 @@ public:
         size_t captured_begin = 0u,
         size_t captured_end = 0u,
         vstd::span<const uint8_t> captured_is_dynamic = {});
-    // Binds a root signature, a graphics pipeline state and one root resource per
-    // property. Only `Shader::root_sig()` / `properties()` are read, so the
-    // parameter is a plain `Shader`: a DSL `RasterShader` and a native raster
-    // shader (also a `RasterShader`, but built from DXIL reflection) both work.
-    void set_raster_shader(
-        Shader const *s,
-        ID3D12PipelineState *state,
-        vstd::span<const BindProperty> resources);
+    void set_raster_pipeline(Shader const *s, ID3D12PipelineState *state);
+    void set_raster_resources(Shader const *s, vstd::span<const BindProperty> resources);
     void dispatch_compute_indirect(
         ComputeShader const *cs,
         Buffer const &indirectBuffer,

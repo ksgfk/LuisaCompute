@@ -11,6 +11,9 @@
 
 #include "ut/ut.hpp"
 #include "test_device.h"
+#if defined(_WIN32) && defined(LUISA_ENABLE_XIR)
+#include <luisa/backends/ext/dx_config_ext.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -179,7 +182,8 @@ void expect_close(float4 actual, float4 expected,
 
 void test_direct_texture_sampling(Device &device) {
     auto texture = device.create_image<float>(
-        PixelStorage::FLOAT4, make_uint2(base_size), level_count);
+        PixelStorage::FLOAT4, make_uint2(base_size), level_count,
+        device.backend_name() == "dx");// sample + write on the same mip
     auto output = device.create_buffer<float4>(
         result_count_per_view * 2u);
     luisa::vector<float4> host(output.size());
@@ -449,7 +453,18 @@ void test_direct_texture_sampling(Device &device) {
 }
 
 int main(int argc, char *argv[]) {
-    auto dc = luisa::test::create_device_from_ut(argc, argv);
+    DeviceConfig config{};
+#if defined(_WIN32) && defined(LUISA_ENABLE_XIR)
+    if (argc > 2) {
+        if (luisa::string_view{argv[1]} == "dx" && luisa::string_view{argv[2]} == "--enhanced-barriers") {
+            struct Enhanced final : DirectXDeviceConfigExt {
+                bool UseEnhancedBarrier() const noexcept override { return true; }
+            };
+            config.extension = luisa::make_unique<Enhanced>();
+        }
+    }
+#endif
+    auto dc = luisa::test::create_device_from_ut(argc, argv, config.extension ? &config : nullptr);
     if (!dc) { return 0; }
     test_direct_texture_sampling(dc->device);
 }

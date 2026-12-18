@@ -422,6 +422,23 @@ void check_bindless_buffer_reads(bool typed) noexcept {
     }
 }
 
+void check_bindless_vector_load(bool typed) noexcept {
+    Case test_case;
+    make_case(test_case, bindless_args());
+    auto *index = dispatch_index(test_case);
+    auto *value = test_case.builder.call(
+        Type::of<float4>(), xir::ResourceReadOp::BINDLESS_BUFFER_READ,
+        {test_case.arguments[0], index, index}, xir::BindlessResourceAccess{.typed = typed, .uniform = false});
+    test_case.builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {test_case.arguments[4], index, value});
+    test_case.builder.return_void();
+    auto text = expect_compile(test_case, 6u);
+    auto start = text.find("@dx.op.rawBufferLoad.f32(");
+    expect(start != luisa::string::npos) << text;
+    if (start != luisa::string::npos) {
+        expect(text.find("i8 15,", start) < text.find('\n', start)) << text;
+    }
+}
+
 void check_bindless_texture_reads(bool typed) noexcept {
     Case test_case;
     make_case(test_case, bindless_args());
@@ -1066,6 +1083,10 @@ int main() {
     };
     "dxil_xir_bindless_sampling"_test = [] { check_bindless_sampling(false); };
     "dxil_xir_bindless_typed_sampling"_test = [] { check_bindless_sampling(true); };
+    "dxil_xir_bindless_vector_load"_test = [] {
+        check_bindless_vector_load(false);
+        check_bindless_vector_load(true);
+    };
     "dxil_xir_bindless_uniformity"_test = [] { check_bindless_uniformity(); };
     "dxil_xir_resource_property_order"_test = [] { check_property_order(); };
     "dxil_xir_bindless_heap_order"_test = [] { check_bindless_heap_order(); };

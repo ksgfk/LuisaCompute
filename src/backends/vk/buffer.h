@@ -2,6 +2,7 @@
 #include "../common/storage_buffer_metadata.h"
 #include "resource.h"
 #include <volk.h>
+#include <luisa/core/stl/optional.h>
 namespace lc::vk {
 class Buffer;
 struct BufferFlusher {
@@ -15,17 +16,25 @@ class Buffer : public Resource {
     size_t _byte_size;
     size_t _addressable_byte_size;
     bool _device_address_capable;
+    // Only a raw external handle can lack creation information. Its owner
+    // must provide the usage bits required by the commands it submits.
+    luisa::optional<VkBufferUsageFlags2KHR> _usage;
 
 public:
     Buffer(Device *device, size_t byte_size,
            size_t addressable_byte_size = 0u,
-           bool device_address_capable = false)
+           bool device_address_capable = false,
+           luisa::optional<VkBufferUsageFlags2KHR> usage = luisa::nullopt)
         : Resource{device},
           _byte_size{byte_size},
           _addressable_byte_size{addressable_byte_size == 0u ?
                                      byte_size :
                                      addressable_byte_size},
-          _device_address_capable{device_address_capable} {}
+          _device_address_capable{device_address_capable}, _usage{usage} {}
+    [[nodiscard]] auto usage() const noexcept { return _usage; }
+    [[nodiscard]] bool permits_usage(VkBufferUsageFlags2KHR required) const noexcept {
+        return !_usage || (*_usage & required) == required;
+    }
     Buffer(Buffer &&) = default;
     // `byte_size` is the API-visible logical size. `addressable_byte_size`
     // is the physical range that may legally appear in a Vulkan descriptor.

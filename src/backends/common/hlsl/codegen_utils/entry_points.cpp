@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <luisa/dsl/raster/raster_interpolation.h>
 #include "../../shader_abi/type_md5.h"
+#include "../../dxil/descriptor_abi.h"
+#include <luisa/core/stl/format.h>
 
 #ifndef LC_NO_HLSL_BUILTIN
 #include "../builtin/hlsl_builtin.hpp"
@@ -96,12 +98,14 @@ size_t AddHeader(CallOpSet const &ops, vstd::StringBuilder &builder, bool isRast
         builder << CodegenUtility::ReadInternalHLSLFile("bfloat16_fallback");
     }
     if (is_spirv) {
-        // Vulkan versions typed bindless descriptors per slot. DXIL keeps its
-        // established contiguous base+slot ABI.
         builder << "#define LUISA_SPIRV_TYPED_BINDLESS_INDIRECT 1\n";
         // DX root UAVs do not carry a view size for capacity queries.
         builder << "#define LUISA_INDIRECT_DISPATCH_BOUNDS_CHECK 1\n";
         builder << CodegenUtility::ReadInternalHLSLFile("spv_alias");
+    } else {
+        using Page = lc::dxil::DxBindlessPage;
+        builder << luisa::format("#define LC_DX_PAGE_SHIFT {}u\n#define LC_DX_PAGE_MASK {}u\n#define LC_DX_BUFFER_WORDS {}u\n",
+                                 Page::shift, Page::slots - 1u, Page::buffer_words);
     }
     if (is_spirv && ops.test(CallOp::ASYNC_COPY)) {
         builder << R"(

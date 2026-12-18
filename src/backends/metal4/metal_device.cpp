@@ -1038,6 +1038,7 @@ void MetalDevice::destroy_accel(uint64_t handle) noexcept {
 }
 
 luisa::string MetalDevice::query(luisa::string_view property) noexcept {
+    if (property == "dsl_raster_jit") { return "true"; }
     using Execution = luisa::compute::DeviceExecutionInfo;
     if (property == Execution::query_name) {
         return Execution{.model = Execution::Model::GPU}.encode();

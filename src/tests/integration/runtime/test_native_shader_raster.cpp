@@ -1253,6 +1253,23 @@ void test_native_raster(Device &device) {
             << "target 1 must hold the complement of the blue quad";
         expect(close(probe_pixel(aux_frame, middle_x, mid_y), clear_color))
             << "target 1 must keep the clear color in the gap";
+
+        if (glsl_available && device.query("independent_blend") == "true") {
+            for (auto mask : {uint8_t{1u}, uint8_t{2u}}) {
+                auto state = no_depth_state;
+                state.blend_state = {true, BlendOp::Add, BlendWeight::Zero, BlendWeight::One, mask};
+                auto draw = shader.launcher();
+                draw.add_uniform(make_float4(1.f)).add_uniform(1.f);
+                stream << raster_ext->clear_render_target(target.view(), clear_color)
+                       << raster_ext->clear_render_target(aux_target.view(), clear_color)
+                       << std::move(draw).draw(quadrant_meshes(), mesh_format, Viewport{0u, 0u, width, height},
+                                               state, nullptr, target, aux_target)
+                       << target.copy_to(luisa::span{color_frame.pixels})
+                       << aux_target.copy_to(luisa::span{aux_frame.pixels}) << synchronize();
+                expect(close(probe_pixel(color_frame, red_x, mid_y), mask == 1u ? clear_color : make_float4(1.f, 0.f, 0.f, 1.f)));
+                expect(close(probe_pixel(aux_frame, red_x, mid_y), mask == 2u ? clear_color : make_float4(0.f, 1.f, 1.f, 1.f)));
+            }
+        }
     };
 
     // ---- 10. fail-closed diagnostics ------------------------------------

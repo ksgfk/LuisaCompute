@@ -7,9 +7,9 @@ namespace luisa::compute {
 
 // The vertex input a DSL `RasterKernel`'s vertex stage receives (`Var<AppData>`).
 //
-// The member order *is* the pipeline's vertex-input contract: it must describe the
-// same attributes, in the same order, as the draw's `MeshFormat` (position, normal,
-// tangent, color, uv0..uv3). `vertex_id` and `instance_id` are the draw's builtins,
+// Native XIR maps the attributes in MeshFormat by semantic (position, normal,
+// tangent, color, uv0..uv3). The order within a stream determines byte offsets.
+// Missing attributes are zero. `vertex_id` and `instance_id` are the draw's builtins,
 // filled by the backend. The mesh's `object_id` is not here: it reaches the shader
 // through the push-constant block.
 //

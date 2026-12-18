@@ -303,7 +303,7 @@ BufferCreationInfo VkCudaInteropImpl::create_interop_buffer(const Type *element,
         buffer,
         buffer_memory,
         size_bytes,
-        _device->enable_device_address());
+        _device->enable_device_address(), buffer_info.usage);
     info.handle = reinterpret_cast<uint64_t>(lc_buffer);
     info.native_handle = lc_buffer->vk_buffer();
     info.element_stride = element_stride;
@@ -371,10 +371,10 @@ class CudaImportedBuffer final : public DefaultBuffer {
 
 public:
     CudaImportedBuffer(Device *device, VkBuffer vk_buffer, VkDeviceMemory memory,
-                       size_t size_bytes, bool device_address_capable,
+                       size_t size_bytes, bool device_address_capable, VkBufferUsageFlags usage,
                        CUcontext cuda_context, CUdeviceptr cuda_ptr, size_t cuda_size,
                        CUmemGenericAllocationHandle cuda_handle) noexcept
-        : DefaultBuffer{device, vk_buffer, memory, size_bytes, device_address_capable},
+        : DefaultBuffer{device, vk_buffer, memory, size_bytes, device_address_capable, usage},
           _cuda_context{cuda_context}, _cuda_ptr{cuda_ptr},
           _cuda_size{cuda_size}, _cuda_handle{cuda_handle} {}
     CudaImportedBuffer(CudaImportedBuffer const &) = delete;
@@ -706,7 +706,7 @@ BufferCreationInfo VkCudaInteropImpl::create_interop_buffer_from_cuda(
             // 5. hand ownership over to the buffer object.
             auto *buffer = new CudaImportedBuffer{
                 _device, attempt.vk_buffer, attempt.vk_memory, size_bytes,
-                _device->enable_device_address(), _cu_context,
+                _device->enable_device_address(), buffer_info.usage, _cu_context,
                 attempt.cuda_ptr, attempt.cuda_size, attempt.cuda_handle};
             // Vulkan keeps its own reference to the imported handle; the
             // exported one and the CUDA mapping reference are ours to drop.

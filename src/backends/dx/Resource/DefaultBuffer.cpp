@@ -1,4 +1,5 @@
 #include <Resource/DefaultBuffer.h>
+#include <luisa/core/logging.h>
 namespace lc::dx {
 DefaultBuffer::DefaultBuffer(
     Device *device,
@@ -11,6 +12,10 @@ DefaultBuffer::DefaultBuffer(
       allocHandle(allocator),
       byteSize(byteSize),
       initState(initState) {
+    // The logical size stays byte-exact. The last word of a structured
+    // or raw descriptor must fit entirely inside the native resource.
+    auto capacity = CalcAlign(std::max<uint64>(byteSize, 4u), 4u);
+    LUISA_ASSERT(capacity >= byteSize, "DX buffer capacity overflow.");
     auto flag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (initState == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE && device->feature_check.enhanced_barriers_supported()) {
         flag |= D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -19,9 +24,9 @@ DefaultBuffer::DefaultBuffer(
         ID3D12Heap *heap;
         uint64 offset;
         allocHandle.allocateHandle = allocHandle.allocator->AllocateBufferHeap(
-            device, name ? name : "default buffer", byteSize, D3D12_HEAP_TYPE_DEFAULT, &heap, &offset,
+            device, name ? name : "default buffer", capacity, D3D12_HEAP_TYPE_DEFAULT, &heap, &offset,
             shared_adaptor ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE);
-        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(byteSize, flag);
+        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(capacity, flag);
         auto func = [&]() {
             return device->device->CreatePlacedResource(
                 heap, offset,
@@ -34,7 +39,7 @@ DefaultBuffer::DefaultBuffer(
         _is_heap_resource = true;
     } else {
         auto prop = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(byteSize, flag);
+        auto buffer = CD3DX12_RESOURCE_DESC::Buffer(capacity, flag);
         auto func = [&]() {
             return device->device->CreateCommittedResource(
                 &prop,

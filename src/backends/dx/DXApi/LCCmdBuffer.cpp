@@ -11,6 +11,8 @@
 #include "../../common/profile_markers.h"
 #ifndef LUISA_ENABLE_XIR
 #include <Shader/RasterShader.h>
+#else
+#include <raster_draw.h>
 #endif// LUISA_ENABLE_XIR
 #include <luisa/core/stl/variant.h>
 #include <luisa/core/stl/hash.h>
@@ -122,6 +124,131 @@ public:
     // zeroed the trailing slot whenever a debug-compiled kernel mixed resource
     // arguments with scalar (uniform) arguments.
     luisa::vector<uint> pending_validations;
+#ifdef LUISA_ENABLE_XIR
+    // Legacy barriers have no simultaneous SRV + UAV state. Preserve the
+    // input mip chain for samplers while texel loads and stores use the UAV.
+    // The command and its captured arguments stay alive through encoding.
+    luisa::unordered_map<const Argument::Texture *, RenderTexture *> sampled_views;
+    void snapshot_sampled_mips(Argument::Texture const &arg, TextureBase *source,
+                               uint levels) {
+        using Access = EnhancedBarrierTracker::Usage;
+        using View = EnhancedBarrierTracker::TexView;
+        auto level = arg.level;
+        auto device = source->GetDevice();
+        auto owned = vstd::create_unique(new RenderTexture(device, std::max(1u, source->Width() >> level),
+                                      std::max(1u, source->Height() >> level), source->Format(),
+                                      source->Dimension(), std::max(1u, source->Depth() >> level),
+                                      levels, false, false, false, device->default_allocator.get()));
+        auto copy = owned.get();
+        for (auto i = 0u; i < copy->Mip(); ++i) {
+            state_tracker->Record(View{source, level + i}, Access::CopySource);
+            state_tracker->Record(View{copy, i}, Access::CopyDest);
+        }
+        GraphicsCmdlistBarrierCallback callback{*bd};
+        state_tracker->UpdateState(&callback);
+        for (auto i = 0u; i < copy->Mip(); ++i) {
+            bd->copy_texture(source, 0u, level + i, copy, 0u, i);
+        }
+        sampled_views.emplace(&arg, copy);
+        bd->get_cb()->get_alloc()->dispose_after_complete(std::move(owned));
+    }
+    struct PendingSnapshot {
+        const Argument::Texture *arg;
+        TextureBase *texture;
+        uint levels;
+    };
+    luisa::vector<PendingSnapshot> pending_snapshots;
+    // A later command in this layer may activate another mip of the source.
+    void finish_snapshots() {
+        for (auto &item : pending_snapshots) {
+            snapshot_sampled_mips(*item.arg, item.texture, item.levels);
+        }
+        pending_snapshots.clear();
+    }
+    void prepare_textures(const Command &command) {
+        using Access = EnhancedBarrierTracker::Usage;
+        auto prepare = [&](auto &dispatch, auto bindings, auto args) {
+            size_t index = 0u;
+            auto visit = [&](const Argument &a) {
+                auto &arg = args[index++];
+                if (a.tag != Argument::Tag::TEXTURE || !(static_cast<uint>(arg.var_usage) & static_cast<uint>(Usage::WRITE))) { return; }
+                auto &bf = a.texture;
+                auto rt = reinterpret_cast<TextureBase *>(bf.handle);
+                LUISA_ASSERT(rt->AllowUAV(), "Texture not allowed for Unordered-Access.");
+                if (arg.sampled_texture & dxil::texture_access::typed_load) { rt->validate_typed_load(); }
+                auto view = EnhancedBarrierTracker::TexView{rt, bf.level};
+                // A shader write is not a valid first activation of a placed
+                // render target. Discard before that write, never on the later
+                // draw, so a partial viewport preserves the producer's pixels.
+                if (rt->claim_raster_mip(bf.level)) [[unlikely]] {
+                    auto tracker = state_tracker;
+                    auto direct = tracker->listType == D3D12_COMMAND_LIST_TYPE_DIRECT;
+                    GraphicsCmdlistBarrierCallback callback{*bd};
+                    if (direct) {
+                        tracker->Record(view, EnhancedBarrierTracker::Usage::RenderTarget);
+                        tracker->UpdateState(&callback);
+                        D3D12_DISCARD_REGION region{0u, nullptr, bf.level, 1u};
+                        bd->get_cb()->cmd_list()->DiscardResource(rt->GetResource(), &region);
+                    } else {
+                        // Compute queues cannot discard a placed RTV. A full
+                        // subresource copy also activates the allocation.
+                        auto extent = make_uint3(std::max(1u, rt->Width() >> bf.level), std::max(1u, rt->Height() >> bf.level), std::max(1u, rt->Depth() >> bf.level));
+                        auto bytes = CommandBufferBuilder::get_copy_texture_buffer_size(rt, extent).alignedBufferSize;
+                        auto upload = bd->get_cb()->get_alloc()->get_temp_upload_buffer(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                        std::memset(static_cast<uint8_t *>(static_cast<const UploadBuffer *>(upload.buffer)->MappedPtr()) + upload.offset, 0, bytes);
+                        tracker->Record(view, EnhancedBarrierTracker::Usage::CopyDest);
+                        tracker->UpdateState(&callback);
+                        bd->copy_buffer_texture(upload, rt, make_uint3(0u), extent, bf.level, CommandBufferBuilder::BufferTextureCopy::BufferToTexture, false);
+                    }
+                }
+                if (auto sampling = arg.sampled_texture & dxil::texture_access::sampling_mask) {
+                    LUISA_ASSERT(rt->AllowSimulAccess(), "Sampling and writing the same mip requires a simultaneous-access texture.");
+                    if (!rt->GetDevice()->feature_check.enhanced_barriers_supported()) {
+                        pending_snapshots.emplace_back(PendingSnapshot{&bf, rt, sampling == dxil::texture_access::base_only ? 1u : rt->Mip() - bf.level});
+                    }
+                }
+            };
+            LUISA_ASSERT(args.size() == bindings.size() + dispatch.arguments().size(), "DX texture argument count mismatch.");
+            for (auto &a : bindings) { visit(a); }
+            for (auto &a : dispatch.arguments()) { visit(a); }
+        };
+        if (command.tag() == Command::Tag::EShaderDispatchCommand) {
+            auto &dispatch = static_cast<const ShaderDispatchCommand &>(command);
+            auto cs = reinterpret_cast<ComputeShader *>(dispatch.handle());
+            prepare(dispatch, cs->arg_bindings(), cs->args());
+        } else if (auto draw = raster::as_draw(command)) {
+            auto shader = reinterpret_cast<const XIRRasterShader *>(draw->handle());
+            auto target_depth = draw->dsv_tex();
+            auto read_only = raster::read_only_depth(draw->raster_state());
+            if (draw->raster_state().sample_count > 1u) {
+                // Only first use of a placed attachment needs activation in
+                // RENDER_TARGET. Subsequent resolves go straight to RESOLVE_DEST.
+                for (auto target : draw->rtv_texs()) {
+                    auto rt = reinterpret_cast<TextureBase *>(target.handle);
+                    if (rt->claim_raster_mip(target.level)) {
+                        state_tracker->Record(EnhancedBarrierTracker::TexView{rt, target.level}, Access::RenderTarget);
+                        GraphicsCmdlistBarrierCallback callback{*bd};
+                        state_tracker->UpdateState(&callback);
+                        D3D12_DISCARD_REGION region{0u, nullptr, target.level, 1u};
+                        bd->get_cb()->cmd_list()->DiscardResource(rt->GetResource(), &region);
+                    }
+                }
+            }
+            if (read_only && target_depth.handle != invalid_resource_handle) {
+                auto depth = reinterpret_cast<TextureBase *>(target_depth.handle);
+                // A placed DSV must be activated in a writable state. Do this
+                // before collecting any simultaneous SRV reads of the same mip.
+                if (depth->claim_raster_mip(0u)) {
+                    state_tracker->Record(EnhancedBarrierTracker::TexView{depth, 0u}, Access::DepthWrite);
+                    GraphicsCmdlistBarrierCallback callback{*bd};
+                    state_tracker->UpdateState(&callback);
+                    bd->get_cb()->cmd_list()->DiscardResource(depth->GetResource(), nullptr);
+                }
+            }
+            prepare(*draw, shader->bindings(), shader->args());
+        }
+    }
+#endif
     [[nodiscard]] bool owns_fallback_blas(uint64_t handle) const noexcept {
         return lc_device != nullptr && lc_device->owns_fallback_blas(handle);
     }
@@ -179,6 +306,7 @@ public:
         /// Only dispatch arguments own `_validate_*` slots; shader-internal
         /// bindings (e.g. printer buffers) contribute nothing.
         bool collect_validation = true;
+        bool has_bindless = false;
         Visitor(
             LCPreProcessVisitor *self,
             SavedArgument const *arg,
@@ -240,16 +368,29 @@ public:
         void operator()(Argument::Texture const &bf) {
             auto rt = reinterpret_cast<TextureBase *>(bf.handle);
             auto usage = static_cast<uint>(arg->var_usage);
+            auto read_srv = (usage & static_cast<uint>(Usage::READ)) != 0u;
             if ((usage & static_cast<uint>(Usage::WRITE)) != 0u) {
                 if (!rt->AllowUAV()) [[unlikely]] {
                     LUISA_ERROR("Texture not allowed for Unordered-Access.");
                 }
-                self->state_tracker->Record(
-                    EnhancedBarrierTracker::TexView{rt, bf.level}, uav_usage);
+                auto view = EnhancedBarrierTracker::TexView{rt, bf.level};
+#ifdef LUISA_ENABLE_XIR
+                read_srv &= (arg->sampled_texture & dxil::texture_access::sampling_mask) != 0u;
+                if (auto it = self->sampled_views.find(&bf); it != self->sampled_views.end()) {
+                    auto copy = it->second;
+                    for (auto i = 0u; i < copy->Mip(); ++i) {
+                        self->state_tracker->Record(EnhancedBarrierTracker::TexView{copy, i}, read_usage);
+                    }
+                    read_srv = false;
+                }
+#endif
+                self->state_tracker->Record(view, uav_usage);
             }
-            if ((usage & static_cast<uint>(Usage::READ)) != 0u) {
-                self->state_tracker->Record(
-                    EnhancedBarrierTracker::TexView{rt, bf.level}, read_usage);
+            if (read_srv) {
+                // The SRV exposes every mip starting at the bound level.
+                for (auto level = bf.level; level < rt->Mip(); ++level) {
+                    self->state_tracker->Record(EnhancedBarrierTracker::TexView{rt, level}, read_usage);
+                }
             }
             if (collect_validation && bf.handle != 0 &&
                 validation_count > 0 && arg->has_texture_base_level) {
@@ -258,30 +399,9 @@ public:
             ++arg;
         }
         void operator()(Argument::BindlessArray const &bf) {
+            has_bindless = true;
             auto arr = reinterpret_cast<BindlessArray *>(bf.handle);
-            vstd::fixed_vector<vstd::HashMap<Resource const *, size_t>::Index, 16> writeMap;
-            auto &write_state_map = self->state_tracker->WriteStateMap();
-            if (!write_state_map.empty()) {
-                arr->Lock();
-                for (auto iter = write_state_map.begin(); iter != write_state_map.end(); ++iter) {
-                    auto &i = *iter;
-                    if (arr->IsPtrInBindless(reinterpret_cast<size_t>(i.first))) {
-                        writeMap.emplace_back(write_state_map.get_index(iter));
-                    }
-                }
-                arr->Unlock();
-            }
-
-            for (auto &&iter : writeMap) {
-                self->state_tracker->Record(
-                    iter.key(),
-                    EnhancedBarrierTracker::Range(0, iter.value()),
-                    read_usage);
-                write_state_map.remove(iter);
-            }
-            self->state_tracker->Record(
-                BufferView(arr->BindlessBuffer()),
-                read_usage);
+            arr->record_reads(*self->state_tracker, read_usage);
             ++arg;
             // Collect the bindless array validation size for the trailing
             // `_validate_*` block; flushed by the dispatch visitor.
@@ -509,29 +629,7 @@ public:
                 state_tracker->Record(bv, EnhancedBarrierTracker::Usage::ComputeUAV);
             }
             for (auto *arr : cs->captured_bindless()) {
-                vstd::fixed_vector<vstd::HashMap<Resource const *, size_t>::Index, 16> writeMap;
-                auto &write_state_map = state_tracker->WriteStateMap();
-                if (!write_state_map.empty()) {
-                    arr->Lock();
-                    for (auto iter = write_state_map.begin();
-                         iter != write_state_map.end(); ++iter) {
-                        auto &i = *iter;
-                        if (arr->IsPtrInBindless(reinterpret_cast<size_t>(i.first))) {
-                            writeMap.emplace_back(write_state_map.get_index(iter));
-                        }
-                    }
-                    arr->Unlock();
-                }
-                for (auto &&iter : writeMap) {
-                    state_tracker->Record(
-                        iter.key(),
-                        EnhancedBarrierTracker::Range(0, iter.value()),
-                        EnhancedBarrierTracker::Usage::ComputeRead);
-                    write_state_map.remove(iter);
-                }
-                state_tracker->Record(
-                    BufferView(arr->BindlessBuffer()),
-                    EnhancedBarrierTracker::Usage::ComputeRead);
+                arr->record_reads(*state_tracker, EnhancedBarrierTracker::Usage::ComputeRead);
             }
             for (auto [acc_handle, is_write] : cs->captured_accels()) {
                 auto *accel = reinterpret_cast<TopAccel *>(acc_handle);
@@ -656,12 +754,9 @@ public:
     void visit(const CurveBuildCommand *) noexcept override { /* TODO */
     }
     void visit(const BindlessArrayUpdateCommand *cmd) noexcept override {
-        // reinterpret_cast<BindlessArray *>(cmd->handle())->Bind(cmd->modifications());
+        if (!BindlessArray::changes(*cmd)) return;
         auto arr = reinterpret_cast<BindlessArray *>(cmd->handle());
-        if (!cmd->empty())
-            arr->PreProcessStates(
-                *bd,
-                *state_tracker);
+        arr->PreProcessStates(*bd, *state_tracker);
     };
 
     void visit(const CustomCommand *cmd) noexcept override {
@@ -803,9 +898,71 @@ public:
 
 #endif// LUISA_ENABLE_XIR
     void visit(const DrawRasterSceneCommand *cmd) noexcept {
-        static_cast<void>(cmd);
-        LUISA_ERROR("DirectX raster shaders are not enabled in the native "
-                    "XIR-to-DXIL profile yet.");
+#ifdef LUISA_ENABLE_XIR
+        using Access = EnhancedBarrierTracker::Usage;
+        LUISA_ASSERT(!cmd->is_native_shader(), "Expected an XIR raster draw.");
+        auto shader = reinterpret_cast<const XIRRasterShader *>(cmd->handle());
+        LUISA_ASSERT(shader->args().size() == shader->bindings().size() + cmd->arguments().size(),
+                     "DX raster argument count mismatch.");
+        uniform_align(32u);
+        auto offset = arg_buffer->size();
+        pending_validations.clear();
+        auto target_depth = cmd->dsv_tex();
+        auto read_only = raster::read_only_depth(cmd->raster_state());
+        Visitor visitor{this, shader->args().data(), *cmd, true, shader->validation_count()};
+        decode_cmd(shader->bindings(), visitor);
+        decode_cmd(cmd->arguments(), visitor);
+        LUISA_ASSERT(pending_validations.size() == shader->validation_count(), "DX raster resource size table mismatch.");
+        for (auto bound : pending_validations) { emplace_data(bound, 4u); }
+        uniform_align(4u);
+        auto size = arg_buffer->size() - offset;
+        arg_vecs->emplace_back(offset, size);
+        for (auto target : cmd->rtv_texs()) {
+            auto texture = reinterpret_cast<TextureBase *>(target.handle);
+            auto view = EnhancedBarrierTracker::TexView{texture, target.level};
+            if (cmd->raster_state().sample_count > 1u) {
+                state_tracker->Record(view, D3D12_BARRIER_SYNC_RESOLVE, D3D12_BARRIER_ACCESS_RESOLVE_DEST, D3D12_BARRIER_LAYOUT_RESOLVE_DEST);
+            } else {
+                state_tracker->Record(view, Access::RenderTarget);
+            }
+        }
+        if (target_depth.handle != invalid_resource_handle) {
+            auto view = EnhancedBarrierTracker::TexView{reinterpret_cast<TextureBase *>(target_depth.handle), 0u};
+            state_tracker->Record(view, read_only ? Access::DepthRead : Access::DepthWrite);
+            // Bindless reads may not have a direct texture argument.
+            if (read_only && visitor.has_bindless) { state_tracker->Record(view, Access::RasterRead); }
+        }
+        for (auto &mesh : cmd->scene()) {
+            raster::validate_mesh(shader->layout().mesh, mesh, [](uint64_t handle) noexcept {
+                return reinterpret_cast<const Buffer *>(handle)->GetByteSize();
+            });
+            for (auto &view : mesh.vertex_buffers()) {
+                auto buffer = reinterpret_cast<const Buffer *>(view.handle());
+                if (is_device_buffer(buffer)) {
+                    state_tracker->Record(BufferView{buffer, view.offset(), view.size()}, Access::VertexRead);
+                }
+            }
+            auto index = raster::draw_range(mesh);
+            if (mesh.indirect()) {
+                auto counts = mesh.indirect_counts();
+                auto buffer = reinterpret_cast<const Buffer *>(counts.handle);
+                if (is_device_buffer(buffer)) {
+                    state_tracker->Record(BufferView{buffer, counts.offset, counts.size}, Access::CopySource);
+                } else {
+                    LUISA_ASSERT(buffer->get_tag() == Resource::Tag::UploadBuffer,
+                                 "Only device or upload buffers are allowed as indirect draw count sources.");
+                }
+            }
+            if (index.indexed() && index.count) {
+                auto buffer = reinterpret_cast<const Buffer *>(index.handle);
+                if (is_device_buffer(buffer)) {
+                    state_tracker->Record(BufferView{buffer, index.offset, index.size_bytes()}, Access::IndexRead);
+                }
+            }
+        }
+#else
+        LUISA_ERROR("DirectX raster draws require the native XIR profile.");
+#endif
     }
 };
 #ifdef LCDX_ENABLE_WINPIX
@@ -857,6 +1014,17 @@ public:
         after_custom_cmd{};
     PendingCopy pending_upload;
     PendingCopy pending_download;
+
+    void reset_allocator_state() noexcept {
+        bd->reset_pipeline_state();
+        views.reset();
+        arg_buffer = {};
+        accel_scratch_buffer = nullptr;
+#ifdef LUISA_ENABLE_XIR
+        indirect_args = nullptr;
+        multisample_colors = {};
+#endif
+    }
 
     void flush_pending_upload() {
         auto cmdList = bd->get_cb()->cmd_list();
@@ -1015,11 +1183,15 @@ public:
             auto usage = static_cast<uint>(arg->var_usage);
             // Native DXIL declares SRV then UAV for a READ_WRITE texture,
             // matching the legacy two-descriptor binding contract.
-            if ((usage & static_cast<uint>(Usage::READ)) != 0u) {
-                self->bind_props->emplace_back(
-                    DescriptorHeapView(
-                        self->device->global_heap.get(),
-                        rt->GetGlobalSRVIndex(bf.level)));
+            if ((usage & static_cast<uint>(Usage::READ)) != 0u || usage == 0u) {
+                auto srv = [&] {
+#ifdef LUISA_ENABLE_XIR
+                    auto &views = self->pp_visitor->sampled_views;
+                    if (auto it = views.find(&bf); it != views.end()) { return it->second->GetGlobalSRVIndex(0u); }
+#endif
+                    return rt->GetGlobalSRVIndex(bf.level);
+                }();
+                self->bind_props->emplace_back(DescriptorHeapView(self->device->global_heap.get(), srv));
             }
             if ((usage & static_cast<uint>(Usage::WRITE)) != 0u) {
                 self->bind_props->emplace_back(
@@ -1031,9 +1203,7 @@ public:
         }
         void operator()(Argument::BindlessArray const &bf) {
             auto arr = reinterpret_cast<BindlessArray *>(bf.handle);
-            auto res = arr->BindlessBuffer();
-            self->bind_props->emplace_back(
-                BufferView(res, 0));
+            self->bind_props->emplace_back(arr->bind_table(*self->bd));
             ++arg;
         }
         void operator()(Argument::Accel const &bf) {
@@ -1088,143 +1258,44 @@ public:
             ++arg;
         }
     };
-    void visit(const ShaderDispatchCommand *cmd) noexcept override {
-        flush_all_pending();
-        GraphicsCmdlistBarrierCallback barrier_callback(*bd);
-#ifdef LCDX_ENABLE_WINPIX
-        auto pix_enabled = luisa::compute::detail::profile_markers_enabled();
-        auto dispose_pix = vstd::scope_exit([&]() {
-            if (pix_enabled) [[unlikely]] {
-                PIXEndEvent(bd->get_cb()->cmd_list());
-            }
-        });
-        if (pix_enabled) [[unlikely]] {
-            auto shader = reinterpret_cast<ComputeShader const *>(cmd->handle());
-            const char *shader_label =
-                shader != nullptr ? shader->label_c_str() : nullptr;
-            const bool has_shader_label =
-                shader_label != nullptr && shader_label[0] != '\0';
-            if (lc_device != nullptr && lc_device->capture_scope_label_active()) {
-                auto pix_label = lc_device->capture_scope_label();
-                pix_label.push_back(':');
-                if (has_shader_label) {
-                    pix_label.append(shader_label);
-                } else {
-                    pix_label.append("Shader dispatch");
-                }
-                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
-                              "%s", pix_label.c_str());
-            } else if (has_shader_label) {
-                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
-                              "%s", shader_label);
-            } else {
-                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
-                              "Shader dispatch");
-            }
-        }
-#endif
-        bind_props->clear();
-        auto shader = reinterpret_cast<ComputeShader const *>(cmd->handle());
-        auto &&tempBuffer = *buffer_vec;
-        buffer_vec++;
-        auto cs = static_cast<ComputeShader const *>(shader);
+    struct PrintBuffers {
         BufferView readback_count_buffer;
         BufferView readback_buffer;
         BufferView count_buffer;
         BufferView data_buffer;
         CommandAllocator *alloc{nullptr};
-        size_t captured_begin = 0u;
-        size_t captured_end = 0u;
-        vstd::span<const uint8_t> captured_is_dynamic;
-        auto BeforeDispatch = [&]() {
-            bind_props->emplace_back(DescriptorHeapView(device->sampler_heap.get()));
-            if (tempBuffer.second > 0) {
-                bind_props->emplace_back(BufferView(arg_buffer.buffer, arg_buffer.offset + tempBuffer.first, tempBuffer.second));
-            }
-            DescriptorHeapView global_heapView(device->global_heap.get());
-            vstd::push_back_func(*bind_props, shader->bindless_count(), [&] { return global_heapView; });
-            if (cs->captured_can_fast_bind() &&
-                (lc_device == nullptr || lc_device->fallback_rtx() == nullptr ||
-                 cs->captured_accel_inst_patches().empty())) {
-                captured_begin = bind_props->size();
-                auto const cap_props = cs->captured_bind_props();
-                bind_props->reserve(captured_begin + cap_props.size());
-                for (auto const &p : cap_props) {
-                    bind_props->emplace_back(p);
-                }
-                captured_end = bind_props->size();
-                for (auto const &patch : cs->captured_accel_inst_patches()) {
-                    auto const *inst_buf = patch.accel->GetInstBuffer();
-                    (*bind_props)[captured_begin + patch.prop_offset] =
-                        inst_buf != nullptr ? BufferView(inst_buf) : BufferView(nullptr, 0u, 0u);
-                }
-                captured_is_dynamic = cs->captured_prop_is_dynamic();
-                Visitor visitor{this, cs->args().data() + cs->arg_bindings().size()};
-                decode_cmd(cmd->arguments(), visitor);
-            } else {
-                Visitor visitor{this, cs->args().data()};
-                decode_cmd(shader->arg_bindings(), visitor);
-                decode_cmd(cmd->arguments(), visitor);
-            }
-            auto printers = shader->printers();
-            if (!printers.empty()) [[unlikely]] {
-                alloc = bd->get_cb()->get_alloc();
-                static const uint zero = 0;
-                auto upload_buffer = alloc->get_temp_upload_buffer(sizeof(uint), 16);
-                count_buffer = alloc->get_temp_default_buffer(sizeof(uint), 16);
-                readback_count_buffer = alloc->get_temp_readback_buffer(sizeof(uint), 16);
-                data_buffer = alloc->get_temp_default_buffer(1024ull * 1024ull, 16);
-                readback_buffer = alloc->get_temp_readback_buffer(1024ull * 1024ull, 16);
-                static_cast<UploadBuffer const *>(upload_buffer.buffer)->CopyData(upload_buffer.offset, {reinterpret_cast<uint8_t const *>(&zero), sizeof(uint)});
-                state_tracker->Record(
-                    BufferView(count_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
-                    EnhancedBarrierTracker::Usage::CopyDest);
-                state_tracker->UpdateState(&barrier_callback);
-                bd->copy_buffer(upload_buffer.buffer, count_buffer.buffer, upload_buffer.offset, count_buffer.offset, sizeof(uint));
-                state_tracker->Record(
-                    BufferView(count_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
-                    EnhancedBarrierTracker::Usage::ComputeUAV);
-                state_tracker->Record(
-                    BufferView(data_buffer.buffer, data_buffer.offset, data_buffer.byteSize),
-                    EnhancedBarrierTracker::Usage::ComputeUAV);
-                state_tracker->UpdateState(&barrier_callback);
-                bind_props->emplace_back(count_buffer);
-                bind_props->emplace_back(data_buffer);
-            }
-        };
-        if (cmd->is_indirect()) {
-            auto &&t = cmd->indirect_dispatch();
-            auto buffer = reinterpret_cast<Buffer *>(t.handle);
-            bind_props->emplace_back();
-            BeforeDispatch();
-            bd->dispatch_compute_indirect(
-                cs, *buffer, t.offset, t.max_dispatch_size, *bind_props,
-                captured_begin, captured_end, captured_is_dynamic);
-        } else if (cmd->is_multiple_dispatch()) {
-            size_t bindCount = bind_props->size();
-            bind_props->emplace_back();
-            BeforeDispatch();
-            auto sizes = cmd->dispatch_sizes();
-            bd->dispatch_compute(
-                cs,
-                sizes,
-                bindCount,
-                *bind_props,
-                captured_begin,
-                captured_end,
-                captured_is_dynamic);
-        } else {
-            auto &&t = cmd->dispatch_size();
-            bind_props->emplace_back(4, make_uint4(t, 0));
-            BeforeDispatch();
-            bd->dispatch_compute(
-                cs,
-                t,
-                *bind_props,
-                captured_begin,
-                captured_end,
-                captured_is_dynamic);
-        }
+    };
+
+    void bind_printers(PrintBuffers &buffers, EnhancedBarrierTracker::Usage access,
+                       GraphicsCmdlistBarrierCallback &barrier_callback) noexcept {
+        auto &[readback_count_buffer, readback_buffer, count_buffer, data_buffer, alloc] = buffers;
+        alloc = bd->get_cb()->get_alloc();
+        static const uint zero = 0;
+        auto upload_buffer = alloc->get_temp_upload_buffer(sizeof(uint), 16);
+        count_buffer = alloc->get_temp_default_buffer(sizeof(uint), 16);
+        if (logger) readback_count_buffer = alloc->get_temp_readback_buffer(sizeof(uint), 16);
+        data_buffer = alloc->get_temp_default_buffer(1024ull * 1024ull, 16);
+        if (logger) readback_buffer = alloc->get_temp_readback_buffer(1024ull * 1024ull, 16);
+        static_cast<UploadBuffer const *>(upload_buffer.buffer)->CopyData(upload_buffer.offset, {reinterpret_cast<uint8_t const *>(&zero), sizeof(uint)});
+        state_tracker->Record(
+            BufferView(count_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
+            EnhancedBarrierTracker::Usage::CopyDest);
+        state_tracker->UpdateState(&barrier_callback);
+        bd->copy_buffer(upload_buffer.buffer, count_buffer.buffer, upload_buffer.offset, count_buffer.offset, sizeof(uint));
+        state_tracker->Record(
+            BufferView(count_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
+            access);
+        state_tracker->Record(
+            BufferView(data_buffer.buffer, data_buffer.offset, data_buffer.byteSize),
+            access);
+        state_tracker->UpdateState(&barrier_callback);
+        bind_props->emplace_back(count_buffer);
+        bind_props->emplace_back(data_buffer);
+    }
+
+    void read_printers(const Shader *shader, const PrintBuffers &buffers,
+                       GraphicsCmdlistBarrierCallback &barrier_callback) noexcept {
+        auto &[readback_count_buffer, readback_buffer, count_buffer, data_buffer, alloc] = buffers;
         if (logger && data_buffer.buffer != nullptr) [[unlikely]] {
             state_tracker->Record(
                 BufferView(count_buffer.buffer, count_buffer.offset, count_buffer.byteSize),
@@ -1269,6 +1340,122 @@ public:
             });
         }
     }
+
+    void visit(const ShaderDispatchCommand *cmd) noexcept override {
+        flush_all_pending();
+        GraphicsCmdlistBarrierCallback barrier_callback(*bd);
+#ifdef LCDX_ENABLE_WINPIX
+        auto pix_enabled = luisa::compute::detail::profile_markers_enabled();
+        auto dispose_pix = vstd::scope_exit([&]() {
+            if (pix_enabled) [[unlikely]] {
+                PIXEndEvent(bd->get_cb()->cmd_list());
+            }
+        });
+        if (pix_enabled) [[unlikely]] {
+            auto shader = reinterpret_cast<ComputeShader const *>(cmd->handle());
+            const char *shader_label =
+                shader != nullptr ? shader->label_c_str() : nullptr;
+            const bool has_shader_label =
+                shader_label != nullptr && shader_label[0] != '\0';
+            if (lc_device != nullptr && lc_device->capture_scope_label_active()) {
+                auto pix_label = lc_device->capture_scope_label();
+                pix_label.push_back(':');
+                if (has_shader_label) {
+                    pix_label.append(shader_label);
+                } else {
+                    pix_label.append("Shader dispatch");
+                }
+                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
+                              "%s", pix_label.c_str());
+            } else if (has_shader_label) {
+                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
+                              "%s", shader_label);
+            } else {
+                PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(),
+                              "Shader dispatch");
+            }
+        }
+#endif
+        bind_props->clear();
+        auto shader = reinterpret_cast<ComputeShader const *>(cmd->handle());
+        auto &&tempBuffer = *buffer_vec;
+        buffer_vec++;
+        auto cs = static_cast<ComputeShader const *>(shader);
+        PrintBuffers print_buffers{};
+        size_t captured_begin = 0u;
+        size_t captured_end = 0u;
+        vstd::span<const uint8_t> captured_is_dynamic;
+        auto BeforeDispatch = [&]() {
+            bind_props->emplace_back(DescriptorHeapView(device->sampler_heap.get()));
+            if (tempBuffer.second > 0) {
+                bind_props->emplace_back(BufferView(arg_buffer.buffer, arg_buffer.offset + tempBuffer.first, tempBuffer.second));
+            }
+            DescriptorHeapView global_heapView(device->global_heap.get());
+            vstd::push_back_func(*bind_props, shader->bindless_count(), [&] { return global_heapView; });
+            if (cs->captured_can_fast_bind() &&
+                std::ranges::all_of(cs->captured_bindless(), [](auto arr) { return arr->has_stable_table(); }) &&
+                (lc_device == nullptr || lc_device->fallback_rtx() == nullptr ||
+                 cs->captured_accel_inst_patches().empty())) {
+                for (auto *arr : cs->captured_bindless()) { static_cast<void>(arr->bind_table(*bd)); }
+                captured_begin = bind_props->size();
+                auto const cap_props = cs->captured_bind_props();
+                bind_props->reserve(captured_begin + cap_props.size());
+                for (auto const &p : cap_props) {
+                    bind_props->emplace_back(p);
+                }
+                captured_end = bind_props->size();
+                for (auto const &patch : cs->captured_accel_inst_patches()) {
+                    auto const *inst_buf = patch.accel->GetInstBuffer();
+                    (*bind_props)[captured_begin + patch.prop_offset] =
+                        inst_buf != nullptr ? BufferView(inst_buf) : BufferView(nullptr, 0u, 0u);
+                }
+                captured_is_dynamic = cs->captured_prop_is_dynamic();
+                Visitor visitor{this, cs->args().data() + cs->arg_bindings().size()};
+                decode_cmd(cmd->arguments(), visitor);
+            } else {
+                Visitor visitor{this, cs->args().data()};
+                decode_cmd(shader->arg_bindings(), visitor);
+                decode_cmd(cmd->arguments(), visitor);
+            }
+            if (!shader->printers().empty()) [[unlikely]] {
+                bind_printers(print_buffers, EnhancedBarrierTracker::Usage::ComputeUAV, barrier_callback);
+            }
+        };
+        if (cmd->is_indirect()) {
+            auto &&t = cmd->indirect_dispatch();
+            auto buffer = reinterpret_cast<Buffer *>(t.handle);
+            bind_props->emplace_back();
+            BeforeDispatch();
+            bd->dispatch_compute_indirect(
+                cs, *buffer, t.offset, t.max_dispatch_size, *bind_props,
+                captured_begin, captured_end, captured_is_dynamic);
+        } else if (cmd->is_multiple_dispatch()) {
+            size_t bindCount = bind_props->size();
+            bind_props->emplace_back();
+            BeforeDispatch();
+            auto sizes = cmd->dispatch_sizes();
+            bd->dispatch_compute(
+                cs,
+                sizes,
+                bindCount,
+                *bind_props,
+                captured_begin,
+                captured_end,
+                captured_is_dynamic);
+        } else {
+            auto &&t = cmd->dispatch_size();
+            bind_props->emplace_back(4, make_uint4(t, 0));
+            BeforeDispatch();
+            bd->dispatch_compute(
+                cs,
+                t,
+                *bind_props,
+                captured_begin,
+                captured_end,
+                captured_is_dynamic);
+        }
+        if (print_buffers.alloc) [[unlikely]] { read_printers(shader, print_buffers, barrier_callback); }
+    }
     void visit(const TextureUploadCommand *cmd) noexcept override {
         flush_all_pending();
 #ifdef LCDX_ENABLE_WINPIX
@@ -1310,6 +1497,75 @@ public:
             CommandBufferBuilder::BufferTextureCopy::BufferToTexture,
             false);
     }
+    // D3D12 copies CPU RTV/DSV descriptors at command recording time. Keep
+    // the last view for each slot for the lifetime of this command list.
+    struct AttachmentView {
+        TextureBase *texture{};
+        uint32_t level{};
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+    };
+    struct AttachmentViews {
+        std::array<AttachmentView, 8u> colors{};
+        std::array<AttachmentView, 2u> depth{};
+    };
+    luisa::optional<AttachmentViews> views;
+
+    static void validate_color_target(TextureBase *rt, uint32_t level) noexcept {
+        LUISA_ASSERT(rt->get_tag() != Resource::Tag::DepthBuffer && rt->get_tag() != Resource::Tag::ExternalDepth &&
+                         level < rt->Mip() && (rt->GetResource()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                     "Invalid DX raster color attachment or mip.");
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE color_view(TextureBase *rt, uint32_t level, uint32_t slot,
+                                           bool clearing = false) noexcept {
+        if (!views) { views.emplace(AttachmentViews{}); }
+        auto &view = views->colors[slot];
+        if (view.texture != rt || view.level != level) {
+            validate_color_target(rt, level);
+            if (!view.cpu.ptr) {
+                auto chunk = bd->get_cb()->get_alloc()->rtv_allocator.allocate(1);
+                view.cpu = reinterpret_cast<DescriptorHeap *>(chunk.handle)->hCPU(chunk.offset);
+            }
+#ifdef LUISA_ENABLE_XIR
+            if (rt->claim_raster_mip(level) && !clearing) {
+                D3D12_DISCARD_REGION region{0u, nullptr, level, 1u};
+                bd->get_cb()->cmd_list()->DiscardResource(rt->GetResource(), &region);
+            }
+#endif
+            auto desc = rt->GetRenderTargetDesc(level);
+            device->device->CreateRenderTargetView(rt->GetResource(), &desc, view.cpu);
+            view.texture = rt;
+            view.level = level;
+        }
+        return view.cpu;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE depth_view(TextureBase *rt, bool clearing, bool read_only = false) noexcept {
+        if (!views) { views.emplace(AttachmentViews{}); }
+        auto &view = views->depth[read_only];
+        if (view.texture != rt) {
+            LUISA_ASSERT(rt->get_tag() == Resource::Tag::DepthBuffer || rt->get_tag() == Resource::Tag::ExternalDepth,
+                         "Invalid DX raster depth attachment.");
+            if (!view.cpu.ptr) {
+                auto chunk = bd->get_cb()->get_alloc()->dsv_allocator.allocate(1);
+                view.cpu = reinterpret_cast<DescriptorHeap *>(chunk.handle)->hCPU(chunk.offset);
+            }
+#ifdef LUISA_ENABLE_XIR
+            if (rt->claim_raster_mip(0u) && !clearing) {
+                bd->get_cb()->cmd_list()->DiscardResource(rt->GetResource(), nullptr);
+            }
+#endif
+            auto desc = rt->GetDepthDesc();
+            if (read_only) {
+                desc.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+                if (desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+                    desc.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+                }
+            }
+            device->device->CreateDepthStencilView(rt->GetResource(), &desc, view.cpu);
+            view.texture = rt;
+        }
+        return view.cpu;
+    }
+
     void visit(const ClearDepthCommand *cmd) noexcept {
 #ifdef LCDX_ENABLE_WINPIX
         PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(), "Clear depth");
@@ -1317,37 +1573,18 @@ public:
             PIXEndEvent(bd->get_cb()->cmd_list());
         });
 #endif
+        flush_all_pending();
         auto rt = reinterpret_cast<TextureBase *>(cmd->handle());
-        auto cmdList = bd->get_cb()->cmd_list();
-        auto alloc = bd->get_cb()->get_alloc();
-        D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle;
-        auto chunk = alloc->dsv_allocator.allocate(1);
-        auto descHeap = reinterpret_cast<DescriptorHeap *>(chunk.handle);
-        dsvHandle = descHeap->hCPU(chunk.offset);
-        D3D12_DEPTH_STENCIL_VIEW_DESC viewDesc{
-            .Format = static_cast<DXGI_FORMAT>(rt->Format()),
-            .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D,
-            .Flags = D3D12_DSV_FLAG_NONE};
-        viewDesc.Texture2D.MipSlice = 0;
-        device->device->CreateDepthStencilView(rt->GetResource(), &viewDesc, dsvHandle);
-        D3D12_CLEAR_FLAGS clearFlags = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
-        cmdList->ClearDepthStencilView(dsvHandle, clearFlags, cmd->value(), 0, 0, nullptr);
+        auto flags = D3D12_CLEAR_FLAG_DEPTH;
+        auto format = DepthBuffer::GFXFormatToDepth(rt->Format());
+        if (format == DepthFormat::D24S8 || format == DepthFormat::D32S8A24) { flags |= D3D12_CLEAR_FLAG_STENCIL; }
+        bd->get_cb()->cmd_list()->ClearDepthStencilView(depth_view(rt, true), flags, cmd->value(), 0u, 0u, nullptr);
     }
-    void visit(const ClearRenderTargetCommand *cmd) {
+    void visit(const ClearRenderTargetCommand *cmd) noexcept {
+        flush_all_pending();
         auto rt = reinterpret_cast<TextureBase *>(cmd->handle());
-        auto cmdList = bd->get_cb()->cmd_list();
-        FLOAT values[4];
-        float4 c_values = cmd->value();
-        std::memcpy(values, &c_values, sizeof(float4));
-
-        auto alloc = bd->get_cb()->get_alloc();
-        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle;
-        auto chunk = alloc->rtv_allocator.allocate(1);
-        auto descHeap = reinterpret_cast<DescriptorHeap *>(chunk.handle);
-        rtvHandle = descHeap->hCPU(chunk.offset);
-        auto viewDesc = rt->GetRenderTargetDesc(cmd->level());
-        device->device->CreateRenderTargetView(rt->GetResource(), &viewDesc, rtvHandle);
-        cmdList->ClearRenderTargetView(rtvHandle, values, 0, nullptr);
+        auto value = cmd->value();
+        bd->get_cb()->cmd_list()->ClearRenderTargetView(color_view(rt, cmd->level(), 0u, true), &value.x, 0u, nullptr);
     }
     void visit(const TextureDownloadCommand *cmd) noexcept override {
         flush_all_pending();
@@ -1527,6 +1764,7 @@ public:
         bottom_build(cmd->handle());
     }
     void visit(const BindlessArrayUpdateCommand *cmd) noexcept override {
+        if (!BindlessArray::changes(*cmd)) return;
         flush_all_pending();
 #ifdef LCDX_ENABLE_WINPIX
         PIXBeginEvent(bd->get_cb()->cmd_list(), get_pix_color(), "Bindless-array update");
@@ -1584,10 +1822,338 @@ public:
                     cmd->custom_cmd_uuid());
         }
     }
+#ifdef LUISA_ENABLE_XIR
+    // Keep indirect arguments separate from the allocator's printer UAVs.
+    // Legacy barriers transition the entire backing resource at once.
+    const DefaultBuffer *indirect_args{};
+
+    void prepare_indirect(const DrawRasterSceneCommand &draw, GraphicsCmdlistBarrierCallback &callback) noexcept {
+        static_assert(sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) == raster::indirect_stride);
+        static_assert(offsetof(D3D12_DRAW_ARGUMENTS, StartVertexLocation) == sizeof(uint2));
+        static_assert(offsetof(D3D12_DRAW_INDEXED_ARGUMENTS, StartIndexLocation) == sizeof(uint2));
+        auto alloc = bd->get_cb()->get_alloc();
+        auto size = draw.scene().size() * raster::indirect_stride;
+        if (!indirect_args || indirect_args->GetByteSize() < size) {
+            auto scratch = vstd::create_unique(new DefaultBuffer(device, size, device->default_allocator.get()));
+            indirect_args = scratch.get();
+            alloc->dispose_after_complete(std::move(scratch));
+        }
+        auto args = BufferView{indirect_args, 0u, size};
+        state_tracker->Record(args, EnhancedBarrierTracker::Usage::CopyDest);
+        state_tracker->UpdateState(&callback);
+        for (auto &mesh : draw.scene()) {
+            if (!mesh.indirect()) { continue; }
+            auto counts = mesh.indirect_counts();
+            auto offsets = raster::indirect_offsets(mesh);
+            auto upload = alloc->get_temp_upload_buffer(sizeof(offsets), sizeof(uint32_t));
+            static_cast<const UploadBuffer *>(upload.buffer)->CopyData(
+                upload.offset, {reinterpret_cast<const uint8_t *>(offsets.data()), sizeof(offsets)});
+            auto base = static_cast<size_t>(&mesh - draw.scene().data()) * raster::indirect_stride;
+            bd->copy_buffer(reinterpret_cast<const Buffer *>(counts.handle), indirect_args, counts.offset, base, counts.size);
+            bd->copy_buffer(upload.buffer, indirect_args, upload.offset, base + counts.size, sizeof(offsets));
+        }
+        state_tracker->Record(args, EnhancedBarrierTracker::Usage::IndirectArgs);
+        state_tracker->UpdateState(&callback);
+    }
+
+    struct MultisampleColor {
+        ID3D12Resource *image{};
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+        size_t index{};
+    };
+    std::array<MultisampleColor, 8u> multisample_colors{};
+
+    // A scene owns its samples until resolve. Cache the last size/format per
+    // slot on this command list and retire all images with the allocator.
+    D3D12_CPU_DESCRIPTOR_HANDLE prepare_multisample_color(
+        uint32_t slot, DXGI_FORMAT format, uint32_t width, uint32_t height, uint32_t samples) noexcept {
+        auto &color = multisample_colors[slot];
+        auto desc = color.image ? color.image->GetDesc() : D3D12_RESOURCE_DESC{};
+        D3D12_CLEAR_VALUE zero{};
+        zero.Format = format;
+        if (desc.Format != format || desc.Width != width || desc.Height != height || desc.SampleDesc.Count != samples) {
+            auto alloc = bd->get_cb()->get_alloc();
+            if (!color.cpu.ptr) {
+                auto chunk = alloc->rtv_allocator.allocate(1u);
+                color.cpu = reinterpret_cast<DescriptorHeap *>(chunk.handle)->hCPU(chunk.offset);
+            }
+            auto heap = CD3DX12_HEAP_PROPERTIES{D3D12_HEAP_TYPE_DEFAULT};
+            desc = CD3DX12_RESOURCE_DESC::Tex2D(format, width, height, 1u, 1u, samples, 0u,
+                                               D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            auto &images = alloc->multisample_images;
+            auto it = std::find_if(images.begin(), images.end(), [&](const auto &entry) {
+                if (entry.busy) return false;
+                auto other = entry.image->GetDesc();
+                return other.Width == width && other.Height == height && other.Format == format && other.SampleDesc.Count == samples;
+            });
+            if (it == images.end()) {
+                auto &entry = images.emplace_back();
+                ThrowIfFailed(device->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, &zero, IID_PPV_ARGS(&entry.image)));
+                entry.view = luisa::make_unique<ExternalTexture>(device, entry.image.Get(), D3D12_RESOURCE_STATE_COMMON,
+                    width, height, static_cast<GFXFormat>(format), TextureDimension::Tex2D, 1u, 1u, false);
+                it = images.end() - 1;
+            }
+            it->busy = true;
+            color.index = static_cast<size_t>(it - images.begin());
+            color.image = it->image.Get();
+            device->device->CreateRenderTargetView(color.image, nullptr, color.cpu);
+        }
+        auto &entry = bd->get_cb()->get_alloc()->multisample_images[color.index];
+        state_tracker->Record(EnhancedBarrierTracker::TexView{entry.view.get(), 0u}, EnhancedBarrierTracker::Usage::RenderTarget);
+        return color.cpu;
+    }
+
+    void resolve_multisample_colors(luisa::span<const Argument::Texture> targets,
+                                    GraphicsCmdlistBarrierCallback &callback) noexcept {
+        auto list = bd->get_cb()->cmd_list();
+        list->OMSetRenderTargets(0u, nullptr, false, nullptr);
+        auto &images = bd->get_cb()->get_alloc()->multisample_images;
+        auto count = static_cast<uint32_t>(targets.size());
+        for (auto i = 0u; i < count; ++i) {
+            auto &entry = images[multisample_colors[i].index];
+            state_tracker->Record(EnhancedBarrierTracker::TexView{entry.view.get(), 0u}, D3D12_BARRIER_SYNC_RESOLVE,
+                                  D3D12_BARRIER_ACCESS_RESOLVE_SOURCE, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE);
+        }
+        state_tracker->UpdateState(&callback);
+        for (auto i = 0u; i < count; ++i) {
+            auto rt = reinterpret_cast<TextureBase *>(targets[i].handle);
+            list->ResolveSubresource(rt->GetResource(), targets[i].level, multisample_colors[i].image,
+                                     0u, static_cast<DXGI_FORMAT>(rt->Format()));
+        }
+        for (auto i = 0u; i < count; ++i) {
+            auto &color = multisample_colors[i];
+            images[color.index].busy = false;
+            color.image = nullptr;
+        }
+    }
+
+    struct RasterBindings {
+        const DrawRasterSceneCommand *draw{};
+        const RasterMesh *mesh{};
+        RasterState pipeline_state{};
+        std::array<D3D12_VERTEX_BUFFER_VIEW, 4u> vertex_views{};
+        D3D12_INDEX_BUFFER_VIEW index_view{};
+    };
+
+    // The caller only extends a batch across consecutive, read-only draws
+    // with the same shader and attachments. No intervening command can
+    // invalidate the root signature, descriptors or input-assembler state.
+    void encode_raster(const DrawRasterSceneCommand *cmd, RasterBindings &bound) noexcept {
+        auto shader = reinterpret_cast<XIRRasterShader *>(cmd->handle());
+        auto &layout = shader->layout();
+        auto &state = cmd->raster_state();
+        auto constants = *buffer_vec++;
+        auto list = bd->get_cb()->cmd_list();
+#ifdef LCDX_ENABLE_WINPIX
+        PIXBeginEvent(list, get_pix_color(), "XIR raster draw");
+        auto end_event = vstd::scope_exit([&] { PIXEndEvent(list); });
+#endif
+        raster::Attachments attachments{};
+        XIRRasterShader::PipelineKey key{};
+        key.state = raster::pipeline_state(state, layout.color_count);
+        std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8u> colors{};
+        D3D12_CPU_DESCRIPTOR_HANDLE depth{};
+        auto targets = cmd->rtv_texs();
+        LUISA_ASSERT(targets.size() <= colors.size(), "Too many DX raster color targets.");
+        for (auto i = 0u; i < targets.size(); ++i) {
+            auto rt = reinterpret_cast<TextureBase *>(targets[i].handle);
+            auto level = targets[i].level;
+            raster::Attachments::validate_color(layout, i, TextureBase::ToPixelFormat(rt->Format()));
+            for (auto j = 0u; j < i; ++j) { LUISA_ASSERT(targets[j].level != level || reinterpret_cast<TextureBase *>(targets[j].handle)->GetResource() != rt->GetResource(), "Duplicate raster color subresource."); }
+            if (state.sample_count == 1u) { colors[i] = color_view(rt, level, i); }
+            else { validate_color_target(rt, level); }
+            key.colors[i] = static_cast<DXGI_FORMAT>(rt->Format());
+            attachments.add(std::max(1u, rt->Width() >> level), std::max(1u, rt->Height() >> level));
+        }
+        if (auto target = cmd->dsv_tex(); target.handle != invalid_resource_handle) {
+            auto rt = reinterpret_cast<TextureBase *>(target.handle);
+            depth = depth_view(rt, false, raster::read_only_depth(state));
+            key.depth = static_cast<DXGI_FORMAT>(rt->Format());
+            attachments.add(rt->Width(), rt->Height());
+            attachments.depth = DepthBuffer::GFXFormatToDepth(rt->Format());
+        }
+        attachments.validate(layout, *cmd);
+        LUISA_ASSERT(!state.conservative || device->feature_check.conservative_raster_supported(),
+                     "Conservative rasterization is unavailable on this DX12 adapter.");
+        auto meshes = cmd->scene();
+        if (!raster::has_primitives(*cmd)) { return; }
+
+        auto draw_constants = [](const RasterMesh &mesh) noexcept {
+            return make_uint4(mesh.object_id(), mesh.base_instance(), static_cast<uint32_t>(mesh.vertex_offset()), 0u);
+        };
+        PrintBuffers print_buffers{};
+        GraphicsCmdlistBarrierCallback barrier_callback{*bd};
+        if (cmd->has_indirect()) { prepare_indirect(*cmd, barrier_callback); }
+        auto previous = bound.mesh;
+        auto same_state = bound.draw && std::memcmp(&key.state, &bound.pipeline_state, sizeof(key.state)) == 0;
+        if (!same_state) {
+            bd->set_raster_pipeline(shader, shader->pipeline(key));
+            bound.pipeline_state = key.state;
+        }
+        auto same_bindings = bound.draw && raster::same_resources(*bound.draw, *cmd, constants.second != 0u);
+        if (same_bindings && constants.second) {
+            // Preprocessing packed this draw's uniforms and validation words
+            // together. Mesh changes update b0 independently in the draw loop.
+            shader->bind_uniforms(list, arg_buffer.buffer->GetAddress() + arg_buffer.offset + constants.first);
+        } else if (!same_bindings) {
+            bind_props->clear();
+            bind_props->reserve(shader->properties().size());
+            bind_props->emplace_back(3u, draw_constants(meshes.front()));
+            bind_props->emplace_back(DescriptorHeapView(device->sampler_heap.get()));
+            if (constants.second) {
+                bind_props->emplace_back(BufferView{arg_buffer.buffer, arg_buffer.offset + constants.first, constants.second});
+            }
+            for (auto i = 0u; i < shader->bindless_count(); ++i) {
+                bind_props->emplace_back(DescriptorHeapView(device->global_heap.get()));
+            }
+            Visitor visitor{this, shader->args().data()};
+            decode_cmd(shader->bindings(), visitor);
+            decode_cmd(cmd->arguments(), visitor);
+            if (!shader->printers().empty()) [[unlikely]] {
+                bind_printers(print_buffers, EnhancedBarrierTracker::Usage::RasterUAV, barrier_callback);
+            }
+            LUISA_ASSERT(bind_props->size() == shader->properties().size(), "DX raster binding count mismatch.");
+            bd->set_raster_resources(shader, *bind_props);
+            previous = &meshes.front();
+        }
+        if (state.sample_count > 1u) {
+            for (auto i = 0u; i < targets.size(); ++i) {
+                colors[i] = prepare_multisample_color(i, key.colors[i], attachments.width, attachments.height,
+                                                    state.sample_count);
+            }
+            state_tracker->UpdateState(&barrier_callback);
+            constexpr float zero[4]{};
+            for (auto i = 0u; i < targets.size(); ++i) { list->ClearRenderTargetView(colors[i], zero, 0u, nullptr); }
+        }
+        if (!bound.draw) {
+            list->OMSetRenderTargets(layout.color_count, colors.data(), false, depth.ptr ? &depth : nullptr);
+        }
+        if (state.stencil_state.enable_stencil &&
+            (!same_state || state.stencil_state.reference != bound.draw->raster_state().stencil_state.reference)) {
+            list->OMSetStencilRef(state.stencil_state.reference);
+        }
+        auto v = cmd->viewport();
+        if (!bound.draw || any(v.start != bound.draw->viewport().start) || any(v.size != bound.draw->viewport().size)) {
+            D3D12_VIEWPORT viewport{static_cast<float>(v.start.x), static_cast<float>(v.start.y),
+                                    static_cast<float>(v.size.x), static_cast<float>(v.size.y), 0.f, 1.f};
+            D3D12_RECT scissor{static_cast<LONG>(v.start.x), static_cast<LONG>(v.start.y),
+                               static_cast<LONG>(v.start.x + v.size.x), static_cast<LONG>(v.start.y + v.size.y)};
+            list->RSSetViewports(1u, &viewport);
+            list->RSSetScissorRects(1u, &scissor);
+        }
+        if (!bound.draw || state.topology != bound.draw->raster_state().topology) {
+            switch (state.topology) {
+                case TopologyType::Point: list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST); break;
+                case TopologyType::Line: list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST); break;
+                case TopologyType::Triangle: list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); break;
+            }
+        }
+        auto &vertex_views = bound.vertex_views;
+        auto &index_view = bound.index_view;
+        for (auto &mesh : meshes) {
+            if (previous->object_id() != mesh.object_id() || previous->base_instance() != mesh.base_instance() ||
+                previous->vertex_offset() != mesh.vertex_offset()) {
+                auto data = draw_constants(mesh);
+                list->SetGraphicsRoot32BitConstants(0u, 3u, &data, 0u);
+            }
+            previous = &mesh;
+            auto streams = mesh.vertex_buffers();
+            auto changed = false;
+            for (auto i = 0u; i < streams.size(); ++i) {
+                auto &src = streams[i];
+                auto &dst = vertex_views[i];
+                auto address = reinterpret_cast<const Buffer *>(src.handle())->GetAddress() + src.offset();
+                LUISA_ASSERT(src.size() <= UINT32_MAX && src.stride() <= D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES,
+                             "DX vertex view exceeds the input-assembler limits.");
+                if (dst.BufferLocation != address || dst.SizeInBytes != src.size() || dst.StrideInBytes != src.stride()) {
+                    dst = {address, static_cast<UINT>(src.size()), static_cast<UINT>(src.stride())};
+                    changed = true;
+                }
+            }
+            if (changed) { list->IASetVertexBuffers(0u, layout.mesh.stream_count, vertex_views.data()); }
+            auto range = raster::draw_range(mesh);
+            if (range.indexed() && range.count) {
+                auto address = reinterpret_cast<const Buffer *>(range.handle)->GetAddress() + range.offset;
+                auto format = range.format == IndexFormat::UInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+                LUISA_ASSERT(range.size_bytes() <= UINT32_MAX, "DX index view is too large.");
+                if (index_view.BufferLocation != address || index_view.SizeInBytes != range.size_bytes() ||
+                    index_view.Format != format) {
+                    index_view = {address, static_cast<UINT>(range.size_bytes()), format};
+                    list->IASetIndexBuffer(&index_view);
+                }
+            }
+            if (mesh.indirect()) {
+                auto offset = static_cast<size_t>(&mesh - meshes.data()) * raster::indirect_stride;
+                list->ExecuteIndirect(shader->indirect_signature(range.indexed()), 1u, indirect_args->GetResource(),
+                                      offset, nullptr, 0u);
+            } else if (!range.indexed()) {
+                list->DrawInstanced(range.count, mesh.instance_count(), static_cast<uint32_t>(mesh.vertex_offset()), mesh.base_instance());
+            } else if (range.count) {
+                list->DrawIndexedInstanced(range.count, mesh.instance_count(), 0u, mesh.vertex_offset(), mesh.base_instance());
+            }
+        }
+        if (state.sample_count > 1u) { resolve_multisample_colors(targets, barrier_callback); }
+        if (print_buffers.alloc) [[unlikely]] { read_printers(shader, print_buffers, barrier_callback); }
+        bound.draw = cmd;
+        bound.mesh = previous;
+    }
+
+    template<typename Iterator>
+    [[nodiscard]] Iterator encode_raster_batch(Iterator first, Iterator end) noexcept {
+        auto head = *first;
+        if (!head || head->p_next || first + 1 == end) { return first; }
+        auto draw = raster::as_draw(*head->cmd);
+        if (!draw) { return first; }
+        auto shader = reinterpret_cast<const XIRRasterShader *>(draw->handle());
+        if (!shader->printers().empty() || !raster::read_only_arguments(shader->args())) { return first; }
+        auto feedback = [&](const DrawRasterSceneCommand &scene) {
+            return raster::attachment_feedback(scene, shader->bindings(), [](const Argument &arg, uint64_t handle) {
+                if (arg.tag == Argument::Tag::TEXTURE) {
+                    return reinterpret_cast<TextureBase *>(arg.texture.handle)->GetResource() ==
+                           reinterpret_cast<TextureBase *>(handle)->GetResource();
+                }
+                return reinterpret_cast<BindlessArray *>(arg.bindless_array.handle)->contains_recorded_texture(reinterpret_cast<TextureBase *>(handle)->GetResource());
+            });
+        };
+        if (feedback(*draw)) { return first; }
+        auto last = first + 1;
+        while (last != end) {
+            auto next = *last;
+            if (!next || next->p_next) { break; }
+            auto candidate = raster::continuation(*draw, *next->cmd);
+            if (!candidate || feedback(*candidate)) { break; }
+            ++last;
+        }
+        if (last == first + 1) { return first; }
+        flush_all_pending();
+        auto &blocks = *pp_visitor->arg_vecs;
+        blocks.clear();
+        blocks.reserve(last - first);
+        pp_visitor->sampled_views.clear();
+        for (auto i = first; i != last; ++i) { pp_visitor->prepare_textures(*(*i)->cmd); }
+        pp_visitor->finish_snapshots();
+        for (auto i = first; i != last; ++i) {
+            pp_visitor->visit(static_cast<const DrawRasterSceneCommand *>((*i)->cmd));
+        }
+        GraphicsCmdlistBarrierCallback barrier_callback{*bd};
+        state_tracker->UpdateState(&barrier_callback);
+        buffer_vec = blocks.data();
+        RasterBindings bound{};
+        for (auto i = first; i != last; ++i) {
+            encode_raster(static_cast<const DrawRasterSceneCommand *>((*i)->cmd), bound);
+        }
+        return last;
+    }
+#endif
+
     void visit(const DrawRasterSceneCommand *cmd) noexcept {
-        static_cast<void>(cmd);
-        LUISA_ERROR("DirectX raster shaders are not enabled in the native "
-                    "XIR-to-DXIL profile yet.");
+#ifdef LUISA_ENABLE_XIR
+        flush_all_pending();
+        RasterBindings bound{};
+        encode_raster(cmd, bound);
+#else
+        LUISA_ERROR("DirectX raster draws require the native XIR profile.");
+#endif
     }
 };
 
@@ -1714,30 +2280,28 @@ void LCCmdBuffer::_execute_chunk(
         // strict submission order so batches can be A/B compared in one process.
         reorder.set_enabled(device->command_reorder_enabled());
         size_t uniform_size = 0;
-        auto add_size = [&](auto const &c, Argument const &a) {
-            if (a.tag != Argument::Tag::UNIFORM) [[likely]]
-                return;
-
-            // uniform_buffer_size +=
-            uniform_size = CalcAlign(uniform_size, a.uniform.alignment);
-            auto bf = c.uniform(a.uniform);
-            uniform_size += std::max<size_t>(4, bf.size_bytes());
+#ifdef LUISA_ENABLE_XIR
+        bool has_raster = false;
+#endif
+        // Each command starts on a 32-byte boundary. Charge its trailing
+        // padding here too, so layer reordering cannot change the total.
+        auto account_uniforms = [&](const ShaderDispatchCommandBase &c, auto bindings, size_t validations) {
+            size_t size = 0u;
+            auto add_size = [&](const Argument &a) {
+                if (a.tag == Argument::Tag::UNIFORM) {
+                    size = CalcAlign(size, a.uniform.alignment) + c.uniform(a.uniform).size_bytes();
+                }
+            };
+            for (auto &a : bindings) { add_size(a); }
+            for (auto &a : c.arguments()) { add_size(a); }
+            size = CalcAlign(size, 4u) + validations * sizeof(uint);
+            uniform_size += CalcAlign(size, 32u);
         };
         auto account_size = [&](ShaderDispatchCommandBase const *c) {
             auto cs = reinterpret_cast<ComputeShader const *>(c->handle());
-            uniform_size = CalcAlign(uniform_size, 32);
-            if (cs->captured_has_uniforms()) {
-                for (auto &&i : cs->arg_bindings()) {
-                    add_size(*c, i);
-                }
-            }
-            for (auto &&i : c->arguments()) {
-                add_size(*c, i);
-            }
-            // Account for validation data (_validate_* fields) in cbuffer
-            if (cs->validation_count() > 0) {
-                uniform_size += cs->validation_count() * sizeof(uint);
-            }
+            auto bindings = cs->arg_bindings();
+            if (!cs->captured_has_uniforms()) { bindings = {}; }
+            account_uniforms(*c, bindings, cs->validation_count());
         };
         // Software ray tracing: a fallback build is recorded here - exactly once,
         // because the build mutates the fallback storage planner - and its
@@ -1824,28 +2388,33 @@ void LCCmdBuffer::_execute_chunk(
                         // constants, so it stages no `_Args`/uniform bytes at all
                         // (and has no `_validate_*` payload): its only cost is the
                         // size it does not add here.
-#ifndef LUISA_ENABLE_XIR
                         if (!c->is_native_shader()) {
-                            auto rs = reinterpret_cast<RasterShader *>(c->handle());
-                            uniform_size = CalcAlign(uniform_size, 32);
-                            for (auto &&i : c->arguments()) {
-                                add_size(*c, i);
-                            }
-                            if (rs->validation_count() > 0) {
-                                uniform_size += rs->validation_count() * sizeof(uint);
-                            }
+#ifdef LUISA_ENABLE_XIR
+                            has_raster = true;
+                            auto rs = reinterpret_cast<const XIRRasterShader *>(c->handle());
+                            account_uniforms(*c, rs->bindings(), rs->validation_count());
+#else
+                            LUISA_ERROR("DirectX raster draws require the native XIR profile.");
+#endif
                         }
-#endif// LUISA_ENABLE_XIR
                     }
                 } break;
             }
         }
-        // Upload CBuffers
-        if (uniform_size > 0) {
-            visitor.arg_buffer = allocator->get_temp_upload_buffer(uniform_size, 32);
-        } else {
-            visitor.arg_buffer = {};
-        }
+        auto allocate_uniforms = [&] {
+            visitor.arg_buffer = uniform_size ? allocator->get_temp_upload_buffer(uniform_size, 32u) : BufferView{};
+        };
+        auto flush_uniforms = [&] {
+            LUISA_ASSERT(argBuffer.size() <= visitor.arg_buffer.byteSize);
+            auto used = CalcAlign(argBuffer.size(), 32u);
+            LUISA_ASSERT(used <= uniform_size);
+            if (used) {
+                static_cast<const UploadBuffer *>(visitor.arg_buffer.buffer)->CopyData(
+                    visitor.arg_buffer.offset, {argBuffer.data(), argBuffer.size()});
+                uniform_size -= used;
+            }
+        };
+        allocate_uniforms();
         auto cmdLists = reorder.command_lists();
         // Layer accounting decides how many barrier boundaries the batch is recorded
         // with, so make it visible when debugging reorder behaviour.
@@ -1865,10 +2434,16 @@ void LCCmdBuffer::_execute_chunk(
                                 i.sync, i.access, i.texture_layout);
             }
             for (auto &i : after_states) {
+                // Bindless handles expand to their metadata buffer in SetRes.
+                // Use that same identity when restoring and resuming a split.
+                auto view = get_resource_view(i.resource);
+                auto buffer = view.try_get<BufferView>();
+                auto resource = buffer ? static_cast<Resource const *>(buffer->buffer) :
+                                         static_cast<Resource const *>(view.get<1>().tex);
                 tracker->restoreStates.emplace(
-                    reinterpret_cast<Resource const *>(luisa::visit([](auto &&t) { return t.handle; }, i.resource)),
+                    resource,
                     EnhancedBarrierTracker::ResotreStates{
-                        get_resource_view(i.resource),
+                        view,
                         i.sync,
                         i.access,
                         i.texture_layout});
@@ -1877,20 +2452,26 @@ void LCCmdBuffer::_execute_chunk(
         if (alloc_type != D3D12_COMMAND_LIST_TYPE_COPY) {
             cmd_buffer->cmd_list()->SetDescriptorHeaps(vstd::array_count(h), h);
         }
-        // for (auto &&command : commands) {
-        for (auto &&lst : cmdLists) {
-
+        auto execute_layer = [&](auto lst) {
             // Clear caches
             pp_visitor.arg_vecs->clear();
+#ifdef LUISA_ENABLE_XIR
+            pp_visitor.sampled_views.clear();
+#endif
             pp_visitor.accel_offset->clear();
             pp_visitor.bottom_accel_datas->clear();
             pp_visitor.build_accel_size = 0;
+#ifdef LUISA_ENABLE_XIR
+            for (auto i = lst; i != nullptr; i = i->p_next) {
+                if (i->cmd) { pp_visitor.prepare_textures(*i->cmd); }
+            }
+            pp_visitor.finish_snapshots();
+#endif
             // Preprocess: record resources' states
             for (auto i = lst; i != nullptr; i = i->p_next) {
                 if (i->cmd)
                     i->cmd->accept(pp_visitor);
             }
-            // command->accept(pp_visitor);
             visitor.bottom_accel_data = pp_visitor.bottom_accel_datas->data();
             DefaultBuffer const *accelScratchBuffer;
             if (pp_visitor.build_accel_size) {
@@ -1925,12 +2506,16 @@ void LCCmdBuffer::_execute_chunk(
                                 i.size));
                     });
                 }
-                tracker->RestoreState(&barrier_callback);
+                flush_uniforms();
+                tracker->restore_for_split(&barrier_callback);
                 auto local_update_accel = std::move(updateAccel);
                 lck.unlock();
                 queue.force_sync(
                     allocator,
                     *cmd_buffer);
+                visitor.reset_allocator_state();
+                argBuffer.clear();
+                allocate_uniforms();
                 for (auto &&i : local_update_accel) {
                     i.accel.visit([&](auto &&p) {
                         p->CheckAccel(cmd_builder);
@@ -1941,18 +2526,22 @@ void LCCmdBuffer::_execute_chunk(
                     cmd_buffer->cmd_list()->SetDescriptorHeaps(vstd::array_count(h), h);
                 }
             }
+        };
+#ifdef LUISA_ENABLE_XIR
+        // Pure compute batches keep their normal inner loop. Only a graphics
+        // submission can contain adjacent draws that share a barrier boundary.
+        if (has_raster) {
+            for (auto i = cmdLists.begin(); i != cmdLists.end();) {
+                auto next = visitor.encode_raster_batch(i, cmdLists.end());
+                if (next == i) { execute_layer(*i++); } else { i = next; }
+            }
+        } else
+#endif
+        {
+            for (auto lst : cmdLists) { execute_layer(lst); }
         }
-        if (visitor.arg_buffer.buffer) {
-            static_cast<UploadBuffer const *>(visitor.arg_buffer.buffer)
-                ->CopyData(
-                    visitor.arg_buffer.offset,
-                    {reinterpret_cast<uint8_t const *>(
-                         argBuffer.data()),
-                     argBuffer.size()});
-            auto aligned_size = CalcAlign(argBuffer.size(), 32);
-            uniform_size = CalcAlign(uniform_size, 32);
-            LUISA_DEBUG_ASSERT(aligned_size == uniform_size);
-        }
+        flush_uniforms();
+        LUISA_DEBUG_ASSERT(uniform_size == 0u);
 
         for (auto &&present : presents) {
             auto swapchain = reinterpret_cast<LCSwapChain *>(present.chain->handle());

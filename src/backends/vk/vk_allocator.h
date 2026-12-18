@@ -90,7 +90,8 @@ public:
         uint3 size,
         uint mip_level,
         VkImageUsageFlags usage,
-        detail::ImageTilingPolicy tiling_policy = detail::ImageTilingPolicy::kDefault);
+        detail::ImageTilingPolicy tiling_policy = detail::ImageTilingPolicy::kDefault,
+        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
     // Creates a VkBuffer plus its own VkDeviceMemory.
     //
     // `usage2` is the 64-bit Vulkan usage mask; when it is non-zero the create

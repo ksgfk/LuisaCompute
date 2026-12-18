@@ -16,9 +16,11 @@ return s[idx*3];
 #define _TYPED_BUFFER_SIZE(arr,idx) arr[(idx)*4+2]
 #define _TYPED_TEXTURE_INDEX(arr,idx) arr[idx]
 #else
-#define _TYPED_BUFFER_INDEX(arr,idx) (arr[0]+(idx))
+#define _TYPED_BUFFER_PAGE(idx) (((idx)>>LC_DX_PAGE_SHIFT)*LC_DX_BUFFER_WORDS)
+#define _TYPED_BUFFER_INDEX(arr,idx) (arr[_TYPED_BUFFER_PAGE(idx)]+((idx)&LC_DX_PAGE_MASK))
+#define _TYPED_BUFFER_PAD(arr,idx) ((arr[_TYPED_BUFFER_PAGE(idx)+1u+(((idx)&LC_DX_PAGE_MASK)>>4)]>>(((idx)&15u)*2u))&3u)
 #define _TYPED_BUFFER_BIAS(arr,idx) 0
-#define _TYPED_TEXTURE_INDEX(arr,idx) (arr[0]+(idx))
+#define _TYPED_TEXTURE_INDEX(arr,idx) (arr[(idx)>>LC_DX_PAGE_SHIFT]+((idx)&LC_DX_PAGE_MASK))
 #endif
 
 #ifdef LUISA_DEBUG_INFO
@@ -83,7 +85,7 @@ return _TYPED_BUFFER_SIZE(arr,arrIdx)/size;
 #else
 uint sz;
 bf[NonUniformResourceIndex(_TYPED_BUFFER_INDEX(arr,arrIdx))].GetDimensions(sz);
-return sz/size;
+return (sz-_TYPED_BUFFER_PAD(arr,arrIdx))/size;
 #endif
 }
 template<typename T,typename I,typename J>
@@ -93,6 +95,6 @@ return _TYPED_BUFFER_SIZE(arr,arrIdx)/size;
 #else
 uint sz;
 bf[_TYPED_BUFFER_INDEX(arr,arrIdx)].GetDimensions(sz);
-return sz/size;
+return (sz-_TYPED_BUFFER_PAD(arr,arrIdx))/size;
 #endif
 }

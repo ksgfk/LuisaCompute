@@ -138,10 +138,22 @@ namespace {
     using namespace std::string_view_literals;
     auto opt_level = lc::dxil::resolve_dxil_opt_level(option.enable_driver_optimization);
     auto block_size = kernel.block_size();
+    // Captured views have no runtime trailer in compute. Hash only the
+    // properties embedded as constants, keeping resource instances reusable.
+    uint64_t captures = 0u;
+    auto bindings = kernel.bound_arguments();
+    for (auto i = 0u; i < bindings.size(); ++i) {
+        if (auto texture = luisa::get_if<Function::TextureBinding>(&bindings[i])) {
+            captures = luisa::hash_combine({captures, i, texture->level});
+        } else if (auto buffer = luisa::get_if<Function::BufferBinding>(&bindings[i])) {
+            captures = luisa::hash_combine({captures, i, buffer->size});
+        }
+    }
     uint64_t data[] = {
-        luisa::hash_value("luisa-dx-xir-dxil-cache-v1"sv),
+        luisa::hash_value("luisa-dx-xir-dxil-cache-v2"sv),
         luisa::hash_value(static_cast<uint64_t>(lc::dxil::kDxilCodegenAbiVersion)),
         kernel.hash(),
+        captures,
         static_cast<uint64_t>(block_size.x) |
             (static_cast<uint64_t>(block_size.y) << 21u) |
             (static_cast<uint64_t>(block_size.z) << 42u),
@@ -163,12 +175,7 @@ namespace {
 // a builtin is compiled for exactly the same target snapshot as user compute.
 namespace detail {
 lc::dxil::DxilTarget native_dxil_target(Device *device) noexcept {
-    // The runtime `Device` only carries the configured extension; the fallback
-    // decision itself lives on `LCDevice`, and an internal builtin never touches
-    // ray tracing, so the configured intent is the exact input it needs.
-    auto use_fallback_rtx = device->device_settings != nullptr &&
-                            device->device_settings->use_fallback_rtx();
-    return build_dxil_target(*device, use_fallback_rtx);
+    return build_dxil_target(*device, device->use_fallback_rtx);
 }
 }// namespace detail
 

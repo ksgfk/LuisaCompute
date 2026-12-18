@@ -4,7 +4,13 @@
 namespace lc::validation {
 BufferCreationInfo VkCudaInteropImpl::create_interop_buffer(const Type *element, size_t elem_count) noexcept {
     auto buffer = impl->create_interop_buffer(element, elem_count);
-    new Buffer{buffer.handle, 0};
+    if (buffer.valid()) { new Buffer{buffer.handle, 0u, false, 0u, buffer.total_size_bytes}; }
+    return buffer;
+}
+BufferCreationInfo VkCudaInteropImpl::create_interop_buffer_from_cuda(
+    const Type *element, size_t elem_count, uint64_t *cuda_device_ptr) noexcept {
+    auto buffer = impl->create_interop_buffer_from_cuda(element, elem_count, cuda_device_ptr);
+    if (buffer.valid()) { new Buffer{buffer.handle, 0u, false, 0u, buffer.total_size_bytes}; }
     return buffer;
 }
 ResourceCreationInfo VkCudaInteropImpl::create_interop_texture(

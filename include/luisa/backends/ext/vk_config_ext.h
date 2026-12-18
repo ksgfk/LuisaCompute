@@ -550,5 +550,7 @@ public:
     // repeated sTypes and backend-owned/promoted-alias collisions before
     // creating the logical device.
     virtual void *device_feature_settings() noexcept { return nullptr; }
+    // Allow VK_EXT_conservative_rasterization on devices that advertise it.
+    [[nodiscard]] virtual bool enable_conservative_rasterization() const noexcept { return true; }
 };
 }// namespace luisa::compute

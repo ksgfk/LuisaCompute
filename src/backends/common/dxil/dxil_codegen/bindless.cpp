@@ -9,10 +9,9 @@
 //  * `BindlessSlotType::MULTIPLE` - three words per slot
 //    `{buffer, packed tex2D, packed tex3D}`, where a packed texture word holds the
 //    global-heap descriptor index in its low 28 bits and the slot-authored sampler
-//    selector in its high 4 bits (`BindlessStruct::write_samp2d`);
-//  * a typed array - a *single* word (word 0) holding the global-heap base index,
-//    so `descriptor = base + slot` for buffers and both texture families (the
-//    host writes `global_heap->GetSubAllocOffset` there through `copy_buffer`).
+//    selector in its high 4 bits (`BindlessStruct::tex2D`);
+//  * typed arrays store a heap base per page. Buffer pages append one
+//    2-bit padding field per slot. The local slot is relative to that base.
 //
 // The descriptors themselves live in the device's global descriptor heap, which
 // the runtime binds once per heap family (`CommandBuffer.cpp` pushes
@@ -25,10 +24,12 @@
 // descriptor ABI, so an SRV descriptor index must never be reinterpreted as a UAV
 // handle (plan 04 §6.3).
 #include "emit.h"
+#include "../descriptor_abi.h"
 
 #include <array>
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/passes/integer_alignment.h>
 
 namespace lc::dxil {
 
@@ -126,6 +127,9 @@ DxilCodegenContext::emit_bindless_descriptor(const xir::Instruction *instruction
                                              const DxilResourceEntry &entry,
                                              DxilResourceKind heap_kind) noexcept {
     BindlessDescriptor result;
+    using Op = luisa::dxil::BinaryOp;
+    auto size_query = instruction->isa<xir::ResourceQueryInst>() && heap_kind == DxilResourceKind::BindlessBufferHeap;
+    auto literal = [&](uint32_t v) { return _builder.make_int_constant(32u, v); };
     if (instruction->operand_count() < 2u) {
         add_error_at(instruction, "a bindless access needs a bindless array and a slot index");
         return result;
@@ -143,7 +147,7 @@ DxilCodegenContext::emit_bindless_descriptor(const xir::Instruction *instruction
         add_error_at(instruction, "the bindless slot index is not available");
         return result;
     }
-result.non_uniform = !value_is_uniform(instruction, slot_operand);
+    result.non_uniform = !value_is_uniform(instruction, slot_operand);
     // M4a: a debug out-of-range slot is reported and the invocation aborts before the
     // descriptor is resolved. The bound is the *slot count* the runtime pushes into the
     // bindless array's `_Global` trailer word (`BindlessArray::size()`), so only an
@@ -155,18 +159,28 @@ result.non_uniform = !value_is_uniform(instruction, slot_operand);
         }
     }
     if (entry.bindless_typed) {
-        // Typed contiguous range: word 0 holds the global-heap base index and the
-        // slot is a relative offset (`_TYPED_BUFFER_INDEX`/`_TYPED_TEXTURE_INDEX`
-        // for the DX ABI), so no sampler is encoded in the slot.
-        auto base = emit_bindless_table_word(instruction, table_it->second,
-                                            _builder.make_int_constant(32u, 0u));
+        using Page = DxBindlessPage;
+        auto page = _builder.create_bin_op(Op::LShr, slot, literal(Page::shift));
+        auto local = _builder.create_bin_op(Op::And, slot, literal(Page::slots - 1u));
+        if (!page || !local) { add_error_at(instruction, "invalid bindless page"); return result; }
+        auto offset = heap_kind == DxilResourceKind::BindlessBufferHeap ?
+                          _builder.create_bin_op(Op::Mul, page, literal(Page::buffer_words)) : page;
+        if (!offset) { add_error_at(instruction, "invalid bindless page offset"); return result; }
+        auto base = emit_bindless_table_word(instruction, table_it->second, offset);
         if (!base) { return result; }
-        result.descriptor_index = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, base, slot);
+        result.descriptor_index = _builder.create_bin_op(Op::Add, base, local);
         if (!result.descriptor_index) {
             add_error_at(instruction, "failed to compute the typed bindless descriptor index");
+            return result;
         }
-        (void)array_value;
-        (void)heap_kind;
+        if (size_query) {
+            auto index = _builder.create_bin_op(Op::Add, offset, _builder.create_bin_op(Op::Add, literal(1u), _builder.create_bin_op(Op::LShr, local, literal(4u))));
+            if (!index) { add_error_at(instruction, "invalid bindless padding index"); return result; }
+            auto word = emit_bindless_table_word(instruction, table_it->second, index);
+            if (!word) { return result; }
+            auto shift = _builder.create_bin_op(Op::Shl, _builder.create_bin_op(Op::And, slot, literal(15u)), literal(1u));
+            result.padding = _builder.create_bin_op(Op::And, _builder.create_bin_op(Op::LShr, word, shift), literal(3u));
+        }
         return result;
     }
     // Mixed slot table: `slot * 3 + {0, 1, 2}`. The runtime allocates the three
@@ -193,7 +207,8 @@ result.non_uniform = !value_is_uniform(instruction, slot_operand);
             luisa::dxil::BinaryOp::LShr, packed,
             _builder.make_int_constant(32u, 28u));
     } else {
-        result.descriptor_index = packed;
+        result.descriptor_index = _builder.create_bin_op(Op::And, packed, literal(0x0fffffffu));
+        if (size_query) { result.padding = _builder.create_bin_op(Op::LShr, packed, literal(30u)); }
     }
     if (!result.descriptor_index) {
         add_error_at(instruction, "failed to decode the bindless descriptor index");
@@ -301,7 +316,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_read(const xir::Instructi
                 .base = byte_address,
                 .stride = 0u,
                 .constant_bytes = 0u,
-                .alignment = 1u,
+                .alignment = static_cast<uint32_t>(type->alignment()),
                 .object_words = 0u,
                 .layout = DxilLayoutKind::Physical};
             auto value = emit_load_value(address, type, 0u);
@@ -338,15 +353,14 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_read(const xir::Instructi
                 add_error_at(instruction, "the bindless byte-buffer offset is not available");
                 return {};
             }
+            auto alignment = static_cast<uint32_t>(xir::integer_value_guaranteed_alignment(offset_operand, 16u));
             DxilAddress address{
                 .kind = DxilAddress::Kind::RawBuffer,
                 .handle = handle,
                 .base = byte_offset,
-                .stride = 0u,
-                .constant_bytes = 0u,
-                .alignment = 1u,
-                .object_words = 0u,
-                .layout = DxilLayoutKind::Physical};
+                .alignment = alignment,
+                .layout = DxilLayoutKind::Physical,
+                .unaligned_bytes = alignment < 4u};
             auto value = emit_load_value(address, type, 0u);
             if (!value) {
                 add_error_at(instruction, luisa::format(
@@ -531,6 +545,9 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_query(const xir::Instruct
                 add_error_at(instruction, "failed to extract the bindless buffer size");
                 return {};
             }
+            if (!descriptor.padding) { add_error_at(instruction, "missing bindless buffer padding"); return {}; }
+            byte_size = _builder.create_bin_op(luisa::dxil::BinaryOp::Sub, byte_size, descriptor.padding);
+            if (!byte_size) { add_error_at(instruction, "invalid bindless buffer size"); return {}; }
             auto size = byte_size;
             if (op == xir::ResourceQueryOp::BINDLESS_BUFFER_SIZE) {
                 auto *stride_operand = query->operand(2u);

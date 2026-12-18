@@ -1,5 +1,7 @@
 #pragma once
 #include <Resource/Resource.h>
+#include <memory>
+#include <atomic>
 #include <Resource/DefaultBuffer.h>
 #include <luisa/vstl/lockfree_array_queue.h>
 #include <DXRuntime/EnhancedBarrierTracker.h>
@@ -7,6 +9,7 @@
 #include <luisa/core/first_fit.h>
 namespace lc::dx {
 using namespace luisa::compute;
+class DescriptorHeap;
 class TextureBase;
 class CommandBufferBuilder;
 class EnhancedBarrierTracker;
@@ -26,41 +29,47 @@ public:
         uint buffer = n_pos;
         uint tex2D = n_pos;
         uint tex3D = n_pos;
-        void write_samp2d(uint tex, uint s) {
-            tex2D = tex | (s << 28);
-        }
-        void write_samp3d(uint tex, uint s) {
-            tex3D = tex | (s << 28);
-        }
     };
 
-    struct MapIndicies {
-        MapIndex buffer;
-        MapIndex tex2D;
-        MapIndex tex3D;
-    };
+    static_assert(sizeof(BindlessStruct) == 12u);
 
 private:
-    vstd::variant<
-        vstd::vector<std::pair<BindlessStruct, MapIndicies>>,
-        vstd::vector<MapIndex>>
-        typed_binded;
+    BindlessSlotType _type;
+    uint _size;
+    // Reordering can run ahead of recording by a whole command list. Each
+    // mixed slot has three references, each typed slot has one.
+    vstd::vector<MapIndex> _pending;
+    vstd::vector<uint64_t> _recorded;
+    Map _recorded_refs;
+    CanonicalMap _recorded_textures;
+    vstd::HashMap<uint64_t, Resource const *> _depth_views;
+    vstd::vector<BindlessStruct> _mixed;
+    struct HostPage {
+        luisa::unique_ptr<DescriptorHeap> staging;
+        vstd::vector<MapIndex> pending;
+        vstd::vector<uint64_t> recorded;
+    };
+    vstd::vector<HostPage> _host_pages;
+    [[nodiscard]] HostPage &_host_page(size_t index);
+    D3D12_SHADER_RESOURCE_VIEW_DESC _null_srv{};
     Map ptrMap;
     CanonicalMap _canonical_buffer_map;
     CanonicalMap _canonical_texture_map;
     mutable std::mutex mtx;
     DefaultBuffer buffer;
-    luisa::FirstFit::Node *_buffer_node = nullptr;
+    using Page = std::shared_ptr<luisa::FirstFit::Node>;
+    using Table = vstd::vector<Page>;
+    std::shared_ptr<Table> _pages;
+    vstd::vector<uint> _words;
+    [[nodiscard]] Page _allocate_table(uint count);
     void _track_canonical_add(uint64_t canonical, bool is_buffer) noexcept;
     void _track_canonical_remove(uint64_t canonical, bool is_buffer) noexcept;
     void Deref(MapIndex &index);
-    void TryReturnIndex(MapIndex &index, uint &originValue);
-    void TryReturnIndexTex(MapIndex &index, uint &originValue);
     MapIndex AddIndex(size_t ptr);
+    void _record_reference(size_t index, uint64_t handle);
     template<typename T>
-    void _BindTexture(vstd::span<const T> mods);
-    mutable vstd::vector<uint> freeQueue;
-    mutable bool offset_setted = false;
+    void _bind(vstd::span<const T> mods);
+    std::atomic_bool _published{false};
 
 public:
     void Lock() const {
@@ -69,9 +78,11 @@ public:
     void Unlock() const {
         mtx.unlock();
     }
-    bool IsPtrInBindless(size_t ptr) const {
-        return ptrMap.find(ptr);
+    [[nodiscard]] bool contains_recorded_texture(ID3D12Resource *texture) const noexcept {
+        std::lock_guard lock{mtx};
+        return static_cast<bool>(_recorded_textures.find(reinterpret_cast<uint64_t>(texture)));
     }
+    void record_reads(EnhancedBarrierTracker &tracker, EnhancedBarrierTracker::Usage usage);
     // Caller must hold the bindless lock.
     [[nodiscard]] bool ContainsPendingCanonical(uint64_t canonical_handle, bool is_buffer) const noexcept {
         return is_buffer ?
@@ -102,40 +113,38 @@ public:
     void Bind(vstd::span<const BindlessArrayUpdateCommand::BufferModification> mods);
     void Bind(vstd::span<const BindlessArrayUpdateCommand::Texture2DModification> mods);
     void Bind(vstd::span<const BindlessArrayUpdateCommand::Texture3DModification> mods);
+    [[nodiscard]] BufferView bind_table(CommandBufferBuilder &builder);
+    [[nodiscard]] bool has_stable_table() const noexcept {
+        return _type == BindlessSlotType::MULTIPLE || _published.load(std::memory_order_acquire);
+    }
+    static bool changes(const BindlessArrayUpdateCommand &cmd);
     void PreProcessStates(
         CommandBufferBuilder &builder,
         EnhancedBarrierTracker &tracker) const;
     void UpdateStates(
         CommandBufferBuilder &builder,
         EnhancedBarrierTracker &tracker,
-        vstd::span<const BindlessArrayUpdateCommand::Modification> mods) const;
+        vstd::span<const BindlessArrayUpdateCommand::Modification> mods);
     template<typename T>
     void _UpdateStates(
         CommandBufferBuilder &builder,
         EnhancedBarrierTracker &tracker,
-        vstd::span<const T> mods) const;
+        vstd::span<const T> mods);
     void UpdateStates(
         CommandBufferBuilder &builder,
         EnhancedBarrierTracker &tracker,
-        vstd::span<const BindlessArrayUpdateCommand::BufferModification> mods) const;
+        vstd::span<const BindlessArrayUpdateCommand::BufferModification> mods);
     void UpdateStates(
         CommandBufferBuilder &builder,
         EnhancedBarrierTracker &tracker,
-        vstd::span<const BindlessArrayUpdateCommand::Texture2DModification> mods) const;
+        vstd::span<const BindlessArrayUpdateCommand::Texture2DModification> mods);
     void UpdateStates(
         CommandBufferBuilder &builder,
         EnhancedBarrierTracker &tracker,
-        vstd::span<const BindlessArrayUpdateCommand::Texture3DModification> mods) const;
+        vstd::span<const BindlessArrayUpdateCommand::Texture3DModification> mods);
 
     DefaultBuffer const *BindlessBuffer() const { return &buffer; }
-    [[nodiscard]] uint size() const {
-        if (auto *v = typed_binded.try_get<vstd::vector<std::pair<BindlessStruct, MapIndicies>>>()) {
-            return static_cast<uint>(v->size());
-        } else if (auto *v = typed_binded.try_get<vstd::vector<MapIndex>>()) {
-            return static_cast<uint>(v->size());
-        }
-        return 0;
-    }
+    [[nodiscard]] uint size() const { return _size; }
     Tag get_tag() const override { return Tag::BindlessArray; }
     BindlessArray(
         Device *device,

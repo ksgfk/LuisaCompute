@@ -75,6 +75,12 @@ add_includedirs("../backends/cuda")
 end)
 test_proj("test_pixel_storage", "unit/core/test_pixel_storage.cpp")
 test_proj("test_eastl_allocation", "unit/core/test_eastl_allocation.cpp")
+if has_config("lc_enable_xir") then
+    test_proj("test_raster_abi_plan", "unit/ext/test_raster_abi_plan.cpp", false, function()
+        add_includedirs("../backends/common")
+        add_deps("lc-shader-abi")
+    end)
+end
 test_proj("test_argument_block_layout", "unit/ext/test_argument_block_layout.cpp", false, function()
     add_includedirs("../backends/common")
 end)
@@ -151,6 +157,10 @@ test_proj("test_dxil_builder", "unit/ext/test_dxil_builder.cpp", false, function
         end)
         -- Native XIR -> DXIL compute code generator (plan 06 §2): a host-only test,
         -- so it compiles shaders without a D3D12 device, without DXC and without HLSL.
+          test_proj("test_dxil_xir_raster", "unit/ext/test_dxil_xir_raster.cpp", false, function()
+              add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
+              add_cxxflags("/bigobj", {tools = "cl"})
+          end)
           test_proj("test_dxil_xir_codegen_core", "unit/ext/test_dxil_xir_codegen_core.cpp", false, function()
               add_deps("lc-dxil-codegen", "lc-dsl", "lc-runtime", "lc-shader-abi")
               add_cxxflags("/bigobj", {tools = "cl"})
@@ -192,7 +202,8 @@ test_proj("test_dxil_xir_codegen_math", "unit/ext/test_dxil_xir_codegen_math.cpp
         if has_config("lc_dx_backend") then
             test_proj("test_dxil_shader_artifact", "unit/ext/test_dxil_shader_artifact.cpp", false, function()
                 add_includedirs("../backends/dx", "../backends/common/dxil")
-                add_deps("lc-backend-dx", "lc-dxil-codegen", "lc-shader-abi")
+                add_files("../backends/dx/Shader/NativeShaderArtifact.cpp")
+                add_deps("lc-dxil-codegen", "lc-shader-abi")
                 add_cxxflags("/bigobj", {tools = "cl"})
             end)
             test_proj("test_dx_xir_codegen_path", "unit/runtime/test_dx_xir_codegen_path.cpp", false, function()
@@ -244,6 +255,11 @@ end)
     test_proj("test_spirv_ray_culling", "unit/ext/test_spirv_ray_culling.cpp", false, function()
         add_deps("lc-spirv")
     end)
+    if has_config("lc_enable_xir") and has_config("lc_vk_backend_use_xir_spirv") then
+        test_proj("test_spirv_xir_raster", "unit/ext/test_spirv_xir_raster.cpp", false, function()
+            add_deps("lc-spirv", "lc-shader-abi")
+        end)
+    end
     test_proj("test_spirv_xir_dialect", "unit/ext/test_spirv_xir_dialect.cpp", false, function()
         add_deps("lc-spirv")
     end)
@@ -592,6 +608,11 @@ test_proj("benchmark_command_reorder", "benchmark/benchmark_command_reorder.cpp"
 --       --filesystem LABEL --route-label LABEL --csv dstorage_dl.csv
 -- No GPU is required to *build* it, but every case needs one to run, so it stays out of CTest.
 test_proj("benchmark_dstorage", "benchmark/benchmark_dstorage.cpp")
+    local native_raster = has_config("lc_enable_xir") and (has_config("lc_dx_backend") or
+        (has_config("lc_vk_backend") and has_config("lc_vk_backend_use_xir_spirv")))
+    if native_raster then
+        test_proj("benchmark_native_xir_raster", "benchmark/benchmark_native_xir_raster.cpp")
+    end
 -- Host-side counterpart measuring pure submission cost (GPU-idle kernels);
 -- run with `xmake run benchmark_command_reorder_host vk` (or dx).
 -- Plan P2.2: the host submission benchmark takes `--descriptor-update-template`
@@ -726,7 +747,7 @@ if not has_config("lc_enable_xir") and
         end)
 end
 end
-if has_config("lc_dx_backend") or
+if (has_config("lc_dx_backend") and not has_config("lc_enable_xir")) or
         (has_config("lc_vk_backend") and has_config("lc_vk_backend_enable_dxc_compatibility")) then
     -- Native HLSL Tile runtime; select DX or VK explicitly at run time.
     test_proj("test_tile_native_runtime_hlsl", "unit/tile/test_tile_native_runtime.cpp", false, function()
@@ -834,9 +855,11 @@ test_proj("test_hip_fmod", "unit/runtime/test_hip_fmod.cpp")
 test_proj("test_switch_case_group", "unit/dsl/test_switch_case_group.cpp")
 -- Host-only coroutine DSL coverage (no backend argument): the two kernels only
 -- build the coroutine AST, so this runs once instead of once per backend.
-test_proj("test_minimal_coro", "unit/dsl/test_minimal_coro.cpp", false, function()
- add_deps("lc-coro")
- end)
+if has_config("lc_enable_xir") then
+    test_proj("test_minimal_coro", "unit/dsl/test_minimal_coro.cpp", false, function()
+        add_deps("lc-coro")
+    end)
+end
 -- Host GUI coverage of the native window event pump (no swapchain involved).
 test_proj("test_native_window_events", "unit/runtime/test_native_window_events.cpp", true)
 if has_config("lc_enable_xir") then
@@ -894,18 +917,19 @@ if has_config("lc_enable_xir") then
     test_proj("test_ast_to_xir", "unit/xir/test_ast_to_xir.cpp", false, function()
         add_defines("LUISA_ENABLE_XIR")
     end)
-test_proj("test_xir_passes", "unit/xir/test_xir_passes.cpp", false, function()
-    add_defines("LUISA_ENABLE_XIR")
-end)
-test_proj("test_assume_simplify", "unit/xir/test_assume_simplify.cpp", false, function()
-    add_defines("LUISA_ENABLE_XIR")
-end)
-test_proj("test_cvp", "unit/xir/test_cvp.cpp", false, function()
-    add_defines("LUISA_ENABLE_XIR")
-end)
-test_proj("test_constraint_elimination", "unit/xir/test_constraint_elimination.cpp", false, function()
-    add_defines("LUISA_ENABLE_XIR")
-end)
+    test_proj("test_xir_passes", "unit/xir/test_xir_passes.cpp", false, function()
+        add_includedirs("../backends/common")
+        add_defines("LUISA_ENABLE_XIR")
+    end)
+    test_proj("test_assume_simplify", "unit/xir/test_assume_simplify.cpp", false, function()
+        add_defines("LUISA_ENABLE_XIR")
+    end)
+    test_proj("test_cvp", "unit/xir/test_cvp.cpp", false, function()
+        add_defines("LUISA_ENABLE_XIR")
+    end)
+    test_proj("test_constraint_elimination", "unit/xir/test_constraint_elimination.cpp", false, function()
+        add_defines("LUISA_ENABLE_XIR")
+    end)
     test_proj("test_ipo_passes", "unit/xir/test_ipo_passes.cpp", false, function()
         add_defines("LUISA_ENABLE_XIR")
     end)
@@ -1173,6 +1197,30 @@ if has_config("lc_dx_backend") and not has_config("lc_enable_xir") then
     end)
     end
 end
+if native_raster or has_config("lc_vk_backend") then
+    test_proj("test_imgui_raster_offline", "integration/runtime/test_imgui_raster_offline.cpp")
+end
+if native_raster then
+    for _, name in ipairs({"test_native_xir_raster", "test_native_xir_raster_resources"}) do
+        test_proj(name, "integration/runtime/" .. name .. ".cpp")
+    end
+    test_proj("test_raster", "integration/runtime/test_raster.cpp", lc_enable_gui)
+    test_proj("test_native_xir_raster_states", "integration/runtime/test_native_xir_raster_states.cpp", false, function()
+        if has_config("lc_vk_backend") then
+            add_deps("lc-volk")
+        end
+    end)
+    test_proj("test_native_xir_raster_rejections", "unit/runtime/test_native_xir_raster_rejections.cpp", false, function()
+        if has_config("lc_vk_backend") then
+            add_deps("lc-volk")
+        end
+        if has_config("lc_reproc_use_xrepo") then
+            add_packages("reproc")
+        else
+            add_deps("reproc")
+        end
+    end)
+end
 -- Native raster shader injection: the dx and vk backends implement the raster route,
 -- every other backend inherits the fail-closed default, so the test decides at runtime
 -- whether to draw or to check that default.
@@ -1413,8 +1461,6 @@ test_proj("test_imgui_compute_offline", "integration/runtime/test_imgui_compute_
 
 -- integration/runtime: DX-only tests
 if has_config("lc_dx_backend") then
-    test_proj("test_raster", "integration/runtime/test_raster.cpp", true)
-    test_proj("test_imgui_raster_offline", "integration/runtime/test_imgui_raster_offline.cpp", false)
     test_proj("test_memory_compact", "integration/runtime/test_memory_compact.cpp", false, function()
         if has_config("lc_vk_backend") then
             add_deps("lc-volk")
@@ -1601,14 +1647,16 @@ end
 -- unpatched SDK dxcompiler.dll themselves and self-skip when no NVIDIA
 -- adapter is present, so they take no backend argument.
 if is_plat("windows") then
-    for _, name in ipairs({
-        "test_repro_nv_undef_const_array",
-        "test_repro_nv_rayquery_pso"
-    }) do
-        test_proj(name, "repro/" .. name .. ".cpp", false, function()
-            add_includedirs("../backends/common/hlsl")
-            add_links("d3d12", "dxgi", "dxguid")
-        end)
+    if not has_config("lc_enable_xir") then
+        for _, name in ipairs({
+            "test_repro_nv_undef_const_array",
+            "test_repro_nv_rayquery_pso"
+        }) do
+            test_proj(name, "repro/" .. name .. ".cpp", false, function()
+                add_includedirs("../backends/common/hlsl")
+                add_links("d3d12", "dxgi", "dxguid")
+            end)
+        end
     end
     -- End-to-end DSL companion of the RayQuery PSO repro: runs through the dx
     -- backend (takes a backend argument like any other device test).

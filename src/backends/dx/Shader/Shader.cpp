@@ -233,11 +233,7 @@ void write_spilled_srv_descriptor(
             if (is_raw) {
                 desc.Format = DXGI_FORMAT_R32_TYPELESS;
                 desc.Buffer.FirstElement = val.offset / 4ull;
-                const uint64 max_elems = avail_bytes / 4ull;
-                const uint64 req_elems = (view_bytes + 3ull) / 4ull;
-                desc.Buffer.NumElements = static_cast<UINT>(std::min<uint64>(
-                    std::max<uint64>(1ull, std::min<uint64>(req_elems, max_elems)),
-                    1073741536ull - desc.Buffer.FirstElement));
+                desc.Buffer.NumElements = static_cast<UINT>(val.buffer->view_word_count(val.offset, view_bytes));
                 desc.Buffer.StructureByteStride = 0u;
                 desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
             } else {
@@ -275,11 +271,7 @@ void write_spilled_uav_descriptor(
             if (is_raw) {
                 desc.Format = DXGI_FORMAT_R32_TYPELESS;
                 desc.Buffer.FirstElement = val.offset / 4ull;
-                const uint64 max_elems = avail_bytes / 4ull;
-                const uint64 req_elems = (view_bytes + 3ull) / 4ull;
-                desc.Buffer.NumElements = static_cast<UINT>(std::min<uint64>(
-                    std::max<uint64>(1ull, std::min<uint64>(req_elems, max_elems)),
-                    1073741536ull - desc.Buffer.FirstElement));
+                desc.Buffer.NumElements = static_cast<UINT>(val.buffer->view_word_count(val.offset, view_bytes));
                 desc.Buffer.StructureByteStride = 0u;
                 desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             } else {
@@ -332,6 +324,46 @@ void write_spilled_uav_descriptor(
     return key;
 }
 
+// Allocator cursors give each recording a distinct table until GPU completion.
+// A reset permits reuse, with generation invalidation owned by the allocator.
+struct SpilledTable {
+    CommandAllocator::CachedSpilledTable *cached;
+    uint base{};
+
+    SpilledTable(CommandAllocator *alloc, DescriptorHeap *heap, uint64_t uid, uint count) noexcept
+        : cached{alloc->acquire_spilled_table(uid, count)} {
+        if (cached) {
+            base = cached->base;
+            if (cached->keys.size() != count) {
+                cached->keys.assign(count, CommandAllocator::SpilledDescriptorKey{});
+                cached->captured_valid = false;
+            }
+        } else if (count) {
+            auto node = heap->SubAllocate(count);
+            LUISA_ASSERT(node, "DX spilled descriptor table could not allocate {} contiguous entries in a heap of {}.", count, heap->Length());
+            base = heap->GetSubAllocOffset(node);
+            alloc->execute_after_complete([heap, node]() { heap->DeAllocate(node); });
+        }
+    }
+
+    void write(DescriptorHeap *heap, Shader::RootSigBinding const &binding,
+               BindProperty const &prop, uint srv_count, bool sm69) const noexcept {
+        auto uav = binding.kind == Shader::RootSigBinding::Kind::SpilledUAV;
+        auto slot = binding.index + (uav ? srv_count : 0u);
+        if (cached) {
+            auto key = make_spilled_descriptor_key(binding, prop, uav, sm69);
+            auto &previous = cached->keys[slot];
+            if (key.kind && key == previous) { return; }
+            previous = key;
+        }
+        if (uav) {
+            write_spilled_uav_descriptor(heap, base + slot, binding, prop, sm69);
+        } else {
+            write_spilled_srv_descriptor(heap, base + slot, binding, prop, sm69);
+        }
+    }
+};
+
 }// namespace
 
 void Shader::bind_compute_resources(
@@ -355,28 +387,14 @@ void Shader::bind_compute_resources(
     auto *cmd_list = cb->get_cb()->cmd_list();
     const bool sm69 = device->feature_check.shader_model_6_9_supported();
     const uint total_spilled = _spilled_srv_count + _spilled_uav_count;
-    uint base = 0u;
-    auto *cached = total_spilled > 0u ?
-                       alloc->acquire_spilled_table(_shader_uid, total_spilled) :
-                       nullptr;
+    SpilledTable table{alloc, heap, _shader_uid, total_spilled};
+    auto base = table.base;
+    auto cached = table.cached;
     const bool has_captured_meta =
         captured_end > captured_begin &&
         captured_end <= resources.size() &&
         captured_is_dynamic.size() == (captured_end - captured_begin);
-    if (cached != nullptr) {
-        base = cached->base;
-        if (cached->keys.size() != total_spilled) {
-            cached->keys.assign(
-                total_spilled, CommandAllocator::SpilledDescriptorKey{});
-            cached->captured_valid = false;
-        }
-    } else if (total_spilled > 0u) {
-        auto *node = heap->SubAllocate(total_spilled);
-        base = heap->GetSubAllocOffset(node);
-        alloc->execute_after_complete([heap, node]() {
-            heap->DeAllocate(node);
-        });
-    }
+
     const bool fast_skip_captured =
         cached != nullptr && cached->captured_valid && has_captured_meta;
     for (size_t i = 0; i < resources.size(); ++i) {
@@ -408,40 +426,13 @@ void Shader::bind_compute_resources(
                     }
                 });
             } break;
-            case RootSigBinding::Kind::SpilledSRV: {
-                if (cached != nullptr) {
-                    if (fast_skip_captured && i >= captured_begin &&
-                        i < captured_end &&
-                        captured_is_dynamic[i - captured_begin] == 0u) {
-                        break;
-                    }
-                    auto const key = make_spilled_descriptor_key(
-                        binding, resources[i], false, sm69);
-                    auto &slot_key = cached->keys[binding.index];
-                    if (key.kind != 0u && slot_key == key) {
-                        break;
-                    }
-                    slot_key = key;
+            case RootSigBinding::Kind::SpilledSRV:
+            case RootSigBinding::Kind::SpilledUAV:
+                if (!(fast_skip_captured && i >= captured_begin && i < captured_end &&
+                      captured_is_dynamic[i - captured_begin] == 0u)) {
+                    table.write(heap, binding, resources[i], _spilled_srv_count, sm69);
                 }
-                write_spilled_srv_descriptor(heap, base + binding.index, binding, resources[i], sm69);
-            } break;
-            case RootSigBinding::Kind::SpilledUAV: {
-                if (cached != nullptr) {
-                    if (fast_skip_captured && i >= captured_begin &&
-                        i < captured_end &&
-                        captured_is_dynamic[i - captured_begin] == 0u) {
-                        break;
-                    }
-                    auto const key = make_spilled_descriptor_key(
-                        binding, resources[i], true, sm69);
-                    auto &slot_key = cached->keys[_spilled_srv_count + binding.index];
-                    if (key.kind != 0u && slot_key == key) {
-                        break;
-                    }
-                    slot_key = key;
-                }
-                write_spilled_uav_descriptor(heap, base + _spilled_srv_count + binding.index, binding, resources[i], sm69);
-            } break;
+                break;
         }
     }
     if (cached != nullptr && has_captured_meta) {
@@ -473,14 +464,8 @@ void Shader::bind_raster_resources(
     auto *cmd_list = cb->get_cb()->cmd_list();
     const bool sm69 = device->feature_check.shader_model_6_9_supported();
     const uint total_spilled = _spilled_srv_count + _spilled_uav_count;
-    uint base = 0u;
-    if (total_spilled > 0u) {
-        auto *node = heap->SubAllocate(total_spilled);
-        base = heap->GetSubAllocOffset(node);
-        alloc->execute_after_complete([heap, node]() {
-            heap->DeAllocate(node);
-        });
-    }
+    SpilledTable table{alloc, heap, _shader_uid, total_spilled};
+    auto base = table.base;
     for (size_t i = 0; i < resources.size(); ++i) {
         auto const &binding = _root_sig_bindings[i];
         switch (binding.kind) {
@@ -511,10 +496,8 @@ void Shader::bind_raster_resources(
                 });
             } break;
             case RootSigBinding::Kind::SpilledSRV:
-                write_spilled_srv_descriptor(heap, base + binding.index, binding, resources[i], sm69);
-                break;
             case RootSigBinding::Kind::SpilledUAV:
-                write_spilled_uav_descriptor(heap, base + _spilled_srv_count + binding.index, binding, resources[i], sm69);
+                table.write(heap, binding, resources[i], _spilled_srv_count, sm69);
                 break;
         }
     }
